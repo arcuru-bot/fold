@@ -1,0 +1,244 @@
+// Child of gate 197. Each invocation gets a clean environment and SDK, with
+// only the synthetic profile shared across the process restart.
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { Socket } from "node:net";
+import { join } from "node:path";
+
+const [, , mode, phase, extension] = process.argv;
+const legacy = extension === "legacy";
+const toolName = legacy ? "pi_fold_context" : "fold";
+const cwd = process.cwd();
+assert(process.env.HOME === cwd && process.env.PI_CODING_AGENT_DIR === cwd && process.env.PATH === "",
+  "Run via GATES=197 npm test");
+let networkAttempts = 0;
+globalThis.fetch = Socket.prototype.connect = () => {
+  networkAttempts++;
+  throw new Error("Network forbidden");
+};
+const sdk = await import("@earendil-works/pi-coding-agent");
+const { createAssistantMessageEventStream } = await import("@earendil-works/pi-ai/compat");
+const { createJiti } = await import("jiti");
+const jiti = createJiti(import.meta.url);
+const context = await jiti.import("./extensions/active-context.ts");
+const { searchHistory } = await jiti.import("./extensions/lib/recall.ts");
+
+const fact = "latch=73🪐";
+const sibling = "umbriel other-branch=91";
+const decisions = ["Release to blue.", "Correction: release to green instead.", "No."];
+// Keep the fact outside the search excerpt, and both outside the brief.
+const result = n => `sample ${n}\n${"r".repeat(3000)}${n === 1 ? "\numbriel\n" : ""}` +
+  `${"r".repeat(3000)}${n === 1 ? `\n${fact}\n` : ""}${"s".repeat(6000)}\nend ${n}`;
+const call = (name, id, args) => ({ type: "toolCall", name, id, arguments: args });
+const text = value => ({ type: "text", text: value });
+const saved = phase === "recover" ? JSON.parse(readFileSync("restart.json")) : null;
+const manager = saved ? sdk.SessionManager.open(saved.file, cwd) : sdk.SessionManager.create(cwd, cwd);
+const cuts = () => manager.getBranch().filter(e => e.customType === "pi-fold-context-event" &&
+  e.data.kind === "context.commit" && e.data.deferred === false);
+
+// Same stream boundary as gate 176. The catalog supplies a descriptor only;
+// use a small window and synthetic usage, not a real tokenizer or API.
+const modelRuntime = await sdk.ModelRuntime.create({
+  authPath: join(cwd, "auth.json"), modelsPath: null, modelsStorePath: join(cwd, "models-store.json"),
+  allowModelNetwork: false, refreshOnCreate: false,
+});
+const model = { ...modelRuntime.getModel("openai", "gpt-4o"), contextWindow: 48_000 };
+await modelRuntime.setRuntimeApiKey(model.provider, "offline-fixture");
+const settingsManager = sdk.SettingsManager.inMemory({
+  compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: { mode: "off" },
+});
+const resourceLoader = new sdk.DefaultResourceLoader({
+  cwd, agentDir: cwd, settingsManager, noExtensions: true, noSkills: true,
+  noPromptTemplates: true, noThemes: true, noContextFiles: true,
+  additionalExtensionPaths: [join(import.meta.dirname, extension, "index.js")],
+  extensionFactories: [pi => pi.registerTool({
+    name: "sample", label: "Sample", description: "Return synthetic evidence.",
+    parameters: { type: "object", properties: { n: { type: "integer" } }, required: ["n"] },
+    async execute(id, { n }) { return { content: [text(result(n))], details: {} }; },
+  })],
+});
+await resourceLoader.reload();
+assert.deepEqual(resourceLoader.getExtensions().errors, []);
+const frames = [];
+const sizes = [];
+const cutFrames = [];
+let reply;
+function assistant(block) {
+  const input = Math.ceil(sizes.at(-1) / 4);
+  return {
+    role: "assistant", content: [block], stopReason: block.type === "toolCall" ? "toolUse" : "stop",
+    provider: model.provider, model: model.id, api: model.api, timestamp: Date.now(),
+    usage: { input, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: input + 1,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+  };
+}
+modelRuntime.streamSimple = (_, wire) => {
+  if (!saved && cuts().length > cutFrames.length) cutFrames.push(frames.length);
+  frames.push(structuredClone(wire.messages));
+  sizes.push(Buffer.byteLength(JSON.stringify(wire.messages)));
+  const message = assistant(reply() ?? text("Done."));
+  const stream = createAssistantMessageEventStream();
+  queueMicrotask(() => {
+    stream.push({ type: "start", partial: message });
+    stream.push({ type: "done", reason: message.stopReason, message });
+    stream.end();
+  });
+  return stream;
+};
+const { session } = await sdk.createAgentSession({ cwd, agentDir: cwd, modelRuntime, model,
+  thinkingLevel: "off", sessionManager: manager, settingsManager, resourceLoader, tools: ["sample", toolName] });
+const errors = [];
+const tool = (frame, id) => frame.find(message => message.role === "toolResult" && message.toolCallId === id);
+function checkPairs(frame, index) {
+  const pending = new Map();
+  for (const message of frame) {
+    if (message.role === "toolResult") {
+      assert.equal(pending.get(message.toolCallId), message.toolName, `frame ${index}: orphan ${message.toolCallId}`);
+      pending.delete(message.toolCallId);
+    } else {
+      assert.equal(pending.size, 0, `frame ${index}: missing ${[...pending.keys()]}`);
+      if (message.role === "assistant") {
+        for (const block of message.content) if (block.type === "toolCall") pending.set(block.id, block.name);
+      }
+    }
+  }
+  assert.equal(pending.size, 0, `frame ${index}: missing final ${[...pending.keys()]}`);
+  assert(!JSON.stringify(frame).includes(sibling), `frame ${index}: sibling leaked`);
+}
+
+async function record() {
+  let n = 0;
+  const sample = () => call("sample", `sample-${++n}`, { n });
+  if (mode === "loop") {
+    reply = () => n < 40 && cuts().length < 2 ? sample() : null;
+    await session.prompt("Collect samples.");
+  } else {
+    for (let i = 0; i < 40 && cuts().length < 2; i++) {
+      reply = () => n === i ? sample() : i === 1 ? text("Deploy now?") : null;
+      await session.prompt(decisions[i] ?? `Collect sample ${i + 1}.`);
+    }
+  }
+  assert.equal(cuts().length, 2, "expected two applied automatic commits");
+  assert.equal(cutFrames.length, 2);
+  assert.equal(frames.length, mode === "loop" ? n + 1 : 2 * n);
+  assert(tool(frames[1], "sample-1")?.content[0].text === result(1), "initial evidence missing");
+  for (const i of cutFrames) {
+    const latest = mode === "loop" ? i : Math.ceil(i / 2);
+    assert(sizes[i] < sizes[i - 1], `frame ${i}: commit did not shrink the wire`);
+    assert(!JSON.stringify(frames[i]).includes(fact), `frame ${i}: early fact still visible`);
+    assert(tool(frames[i], `sample-${latest}`)?.content[0].text === result(latest), `frame ${i}: fresh sample lost`);
+  }
+  assert(tool(frames.at(-1), `sample-${n}`)?.content[0].text === result(n), "fresh sample lost");
+
+  // Leave a genuine, addressable sibling in the same file. Resume on a branch
+  // ending with a historical tool pair that predates the read-only tool name.
+  const leaf = manager.getLeafId();
+  manager.appendMessage({ role: "user", content: sibling, timestamp: Date.now() });
+  const [other] = searchHistory(manager, { query: "other-branch" });
+  manager.branch(leaf);
+  manager.appendMessage(assistant(call("pi_fold_context", "legacy", { action: "peek", id: "old" })));
+  manager.appendMessage({ role: "toolResult", toolName: "pi_fold_context", toolCallId: "legacy",
+    content: [text("obsolete-payload")], details: { ephemeral: "one read" }, isError: false, timestamp: Date.now() });
+  manager.appendMessage(assistant(text("Read.")));
+  writeFileSync("restart.json", JSON.stringify({ file: manager.getSessionFile(), other: other.id, n }));
+  return { samples: n, cuts: cutFrames.map(i => ({ frame: i + 1, before: sizes[i - 1], after: sizes[i] })) };
+}
+
+async function recover() {
+  assert.equal(cuts().length, 2);
+  assert(manager.getEntries().some(e => e.message?.content === sibling), "missing negative control");
+  const entries = manager.getBranch();
+  const state = context.materializeActiveContextState(entries, manager.getSessionId());
+  const early = entries.find(e => e.message?.toolCallId === "sample-1");
+  assert(state && early, "restart lost the fold state or the first result");
+  const child = state.folds.find(f => f.parentId && context.flattenFoldRefs(f, state).some(r => r.entryId === early.id));
+  assert(child && state.folds.some(f => f.id === child.parentId), "first result must be nested after restart");
+  let reads = 0;
+  async function invoke(args, denied = false) {
+    const id = `read-${++reads}`;
+    const start = frames.length;
+    reply = () => frames.length === start + 1 ? call("fold", id, args) : null;
+    await session.prompt("Continue.");
+    assert.equal(frames.length, start + 2, `${id}: missing provider return`);
+    const response = tool(frames.at(-1), id);
+    assert(response, `${id}: missing ${args.action} result`);
+    const payload = response.content[0].text;
+    assert.equal(response.isError, denied, `${id} ${args.action}: ${payload.slice(0, 160)}`);
+    if (denied) return payload;
+    const data = JSON.parse(payload);
+    if (data.items) {
+      const units = data.items.reduce((total, item) => total + item.text.length, 0);
+      assert(data.items.length <= 20 && units <= args.chars, `${id}: ${units} text units in ${data.items.length} items`);
+    }
+    return data;
+  }
+  const { hits } = await invoke({ action: "search", query: "umbriel" });
+  const first = frames[0];
+  assert(!JSON.stringify(first).includes(fact), "fact already visible on restart");
+  assert(tool(first, `sample-${saved.n}`)?.content[0].text === result(saved.n), "fresh sample lost on restart");
+  assert.match(tool(first, "legacy").content[0].text, /Ephemeral peek consumed/);
+  assert(!JSON.stringify(first).includes("obsolete-payload"));
+  assert.equal(hits.length, 1);
+  const [hit] = hits;
+  assert.equal(hit.role, "toolResult");
+  assert(hit.excerpt.length <= 240 && hit.excerpt.includes("umbriel"));
+  assert(!JSON.stringify(frames[1]).includes(fact), "search exposed evidence beyond the excerpt");
+  const expected = result(1);
+  let next = { action: "peek", id: hit.id, chars: 4096 };
+  let full = "";
+  while (next) {
+    assert(reads <= 3 && full.length < expected.length, "peek did not terminate within three pages");
+    const page = await invoke(next);
+    assert.equal(page.items.length, 1);
+    const [item] = page.items;
+    assert.equal(item.id, hit.id);
+    assert.equal(item.offset, full.length);
+    assert(item.text.length > 0 && item.text.length <= 4096);
+    assert(expected.startsWith(item.text, item.offset), `incorrect page at offset ${item.offset}`);
+    full += item.text;
+    next = page.next;
+  }
+  assert(full === expected, `reconstructed ${full.length} units, expected ${expected.length}`);
+  if (mode === "requests") {
+    const { hits: [correction, original] } = await invoke({ action: "search", query: "release" });
+    const { hits: [refusal] } = await invoke({ action: "search", query: "No." });
+    assert(original.order < correction.order && correction.order < refusal.order);
+    const dialogue = [];
+    next = { action: "range", id: original.id, through: refusal.id, chars: 16384 };
+    while (next) {
+      assert(reads < 12, "range did not terminate");
+      const page = await invoke(next);
+      for (const item of page.items) {
+        if (item.role === "user" || item.text === "Deploy now?") dialogue.push([item.role, item.text]);
+      }
+      next = page.next;
+    }
+    assert.deepEqual(dialogue, [["user", decisions[0]], ["user", decisions[1]],
+      ["assistant", "Deploy now?"], ["user", decisions[2]]]);
+  }
+  assert.match(await invoke({ action: "peek", id: saved.other }, true), /stale history reference/);
+  for (let i = 1; i < reads; i++) {
+    for (const frame of frames.slice(i * 2)) {
+      const consumed = tool(frame, `read-${i}`);
+      assert.match(consumed?.content[0].text, /Ephemeral peek consumed/, `read-${i}`);
+      assert(JSON.stringify(consumed).length < 512, `read-${i}: payload retained behind placeholder`);
+    }
+  }
+  return { folds: state.folds.length, reads, recoveredUnits: full.length };
+}
+
+try {
+  await session.bindExtensions({ onError: error => errors.push(error) });
+  assert(session.getActiveToolNames().includes(toolName), `missing ${toolName}`);
+  assert(!session.getActiveToolNames().includes(legacy ? "fold" : "pi_fold_context"));
+  const report = saved ? await recover() : await record();
+  frames.forEach(checkPairs);
+  assert.deepEqual(errors, []);
+  assert.equal(networkAttempts, 0);
+  console.log(JSON.stringify({ mode, phase, frames: frames.length, peakBytes: Math.max(...sizes), ...report }));
+} catch (error) {
+  console.error({ sizes, cutFrames, errors, lastError: session.agent.state.messages.at(-1)?.errorMessage });
+  throw error;
+} finally {
+  session.dispose();
+}

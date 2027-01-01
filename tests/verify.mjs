@@ -24,10 +24,10 @@ const assert = Object.assign(
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const projectRoot = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -21352,6 +21352,39 @@ async function gatePeekSkipsJsonOmittedFields() {
   };
 }
 
+// Keep the SDK and the extension's peers in the same dependency tree. A second
+// install lets this run against an older host without changing the CI lockfile.
+async function gateRepeatedCutRecovery() {
+  const modules = resolve(process.env.FOLD_SDK_MODULES || join(projectRoot, "node_modules"));
+  const legacy = process.env.FOLD_LEGACY_EXTENSIONS;
+  const version = JSON.parse(await readFile(join(modules, "@earendil-works/pi-coding-agent/package.json"))).version;
+  if (process.env.FOLD_SDK_MODULES) assert.equal(version, "1.5.2", "expected the isolated Pi 1.5.2 install");
+  const root = await mkdtemp(join(tmpdir(), "fold-proof-"));
+  const reports = [];
+  try {
+    await symlink(modules, join(root, "node_modules"), "dir");
+    await cp(join(projectRoot, "extensions"), join(root, "extensions"), { recursive: true });
+    if (legacy) await cp(legacy, join(root, "legacy"), { recursive: true });
+    const script = join(root, "recovery.mjs");
+    await cp(join(projectRoot, "tests/recovery.mjs"), script);
+    for (const mode of ["loop", "requests"]) {
+      const cwd = await mkdtemp(join(root, mode));
+      for (const phase of ["record", "recover"]) {
+        const writer = legacy && phase === "record" ? "legacy" : "extensions";
+        const run = spawnSync(process.execPath, [script, mode, phase, writer], {
+          cwd, encoding: "utf8", timeout: 60_000,
+          env: { HOME: cwd, PI_CODING_AGENT_DIR: cwd, PATH: "", TMPDIR: cwd },
+        });
+        assert.equal(run.status, 0, `Pi ${version} ${mode}/${phase}: ${run.error ?? run.signal ?? ""}\n${run.stdout}${run.stderr}`);
+        reports.push(JSON.parse(run.stdout));
+      }
+    }
+    return { version, legacyWriter: Boolean(legacy), reports };
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
 const gates = [
   [1, "Registration, parse and deployment branding", gateRegistrationAndBranding],
   [2, "The durable record: lattice, chain and rollback", gateDurableRecord],
@@ -21495,6 +21528,7 @@ const gates = [
   [194, "Overflow rollback handles Pi 1.12 recoverable-length and context_edit tails", gateOverflowRollbackHandlesRecoverableLengthAndContextEdits],
   [195, "Peek skips JSON-omitted message fields such as undefined custom details", gatePeekSkipsJsonOmittedFields],
   [196, "Recall follows the live Pi branch across restarts", gateRecall],
+  [197, "Discover nested evidence after repeated automatic cuts in Pi", gateRepeatedCutRecovery],
   [189, "The package entry is the whole deployment", gatePackageEntryIsTheWholeDeployment],
   [174, "A bounded delta run keeps the replay bounded", gateBoundedDeltaRun],
   [175, "A fold is proven once per replay", gateFoldProvenOncePerReplay],

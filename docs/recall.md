@@ -10,3 +10,34 @@ References bind the Pi entry, session, role and visible text. Every call uses `g
 The source is the original persisted message, not Fold's nested or clipped view. Read user, assistant and tool-result text blocks in order, separated by two newlines. Ordinary assistant calls render as `[tool call: NAME]` followed by a newline and JSON arguments. Images, reasoning, unknown blocks, metadata, details, non-message entries and other roles are omitted. Both calls and results for `fold` and `pi_fold_context` are excluded; pass the same trusted deployment tool name to both functions if renamed. No files or artifact paths in history are followed: text truncated before Pi stored it is outside this contract.
 
 Offline checks: `GATES=148,187,196 npm test` (clipping, nested folding and Unicode paging, on-disk Pi restart and branch isolation).
+
+## Repeated cuts in real Pi (gate 197)
+
+`GATES=197 npm test` uses the lockfile SDK. To test Pi **1.5.2** without replacing the project's dependencies, provision a separate SDK once (Node 22, npm registry or populated cache):
+
+```sh
+npm ci --ignore-scripts --no-audit --no-fund
+fixture=$(mktemp -d)
+npm install --prefix "$fixture" --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@1.5.2
+```
+
+Run offline from the checkout. The second run uses this fork's pre-recall release to write the folds, then the current extension to reopen them. It requires that commit locally.
+
+```sh
+GATES=197 FOLD_SDK_MODULES="$fixture/node_modules" npm test
+git archive d432b69c791c542da6e610c88ef392311aba4608 extensions | tar -x -C "$fixture"
+GATES=197 FOLD_SDK_MODULES="$fixture/node_modules" FOLD_LEGACY_EXTENSIONS="$fixture/extensions" npm test
+```
+
+Each scenario restarts in a fresh process with a temporary home and synthetic session. Pi runs its tool loop and loads Fold normally. A scripted `streamSimple` records provider input instead of sending it. Native compaction is off; Fold uses its defaults with a 48,000-token window and simulated usage (message JSON bytes divided by four, rounded up).
+
+The first result contains `umbriel` and, outside the search excerpt, a latch value. After two automatic commits, the test verifies that the result is nested and the value is absent from the projected history. It uses only a keyword, then the returned hit and continuations, to reconstruct all 12,036 UTF-16 units in three pages. It also checks tool pairs, raw recent evidence, one-response reads, a sibling with the same keyword, a legacy tool pair, and the order of a decision, correction and refusal.
+
+Pi 1.5.2 baseline with the current writer (illustrative, not thresholds):
+
+| History | Samples | Recording frames | First cut, bytes before → after | Second cut, bytes before → after | Recovery frames |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One tool loop | 22 | 23 | 141,438 → 36,073 | 149,489 → 32,472 | 10 |
+| Separate requests | 21 | 42 | 146,027 → 25,087 | 142,179 → 26,756 | 18 |
+
+Sizes compare consecutive `JSON.stringify(wire.messages)` frames, including intervening work, not billed tokens or net savings. Gate output includes the SDK version, cut frames and peak bytes. On failure, check the scenario, phase, frame sizes, cut indexes and SDK errors. This tests retrieval mechanics, not whether a model would choose the right query or act on the correction.
