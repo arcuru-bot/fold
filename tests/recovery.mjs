@@ -6,6 +6,8 @@ import { Socket } from "node:net";
 import { join } from "node:path";
 
 const [, , mode, phase, extension] = process.argv;
+const comparison = phase === "compare" ? await import("./working-set.mjs") : null;
+const raw = comparison && extension === "raw";
 const legacy = extension === "legacy";
 const toolName = legacy ? "pi_fold_context" : "fold";
 const cwd = process.cwd();
@@ -42,7 +44,7 @@ const modelRuntime = await sdk.ModelRuntime.create({
   authPath: join(cwd, "auth.json"), modelsPath: null, modelsStorePath: join(cwd, "models-store.json"),
   allowModelNetwork: false, refreshOnCreate: false,
 });
-const model = { ...modelRuntime.getModel("openai", "gpt-4o"), contextWindow: 48_000 };
+const model = { ...modelRuntime.getModel("openai", "gpt-4o"), contextWindow: comparison?.windowSize ?? 48_000 };
 await modelRuntime.setRuntimeApiKey(model.provider, "offline-fixture");
 const settingsManager = sdk.SettingsManager.inMemory({
   compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: { mode: "off" },
@@ -50,7 +52,7 @@ const settingsManager = sdk.SettingsManager.inMemory({
 const resourceLoader = new sdk.DefaultResourceLoader({
   cwd, agentDir: cwd, settingsManager, noExtensions: true, noSkills: true,
   noPromptTemplates: true, noThemes: true, noContextFiles: true,
-  additionalExtensionPaths: [join(import.meta.dirname, extension, "index.js")],
+  additionalExtensionPaths: raw ? [] : [join(import.meta.dirname, comparison ? "extensions" : extension, "index.js")],
   extensionFactories: [pi => pi.registerTool({
     name: "sample", label: "Sample", description: "Return synthetic evidence.",
     parameters: { type: "object", properties: { n: { type: "integer" } }, required: ["n"] },
@@ -75,7 +77,7 @@ function assistant(block) {
 modelRuntime.streamSimple = (_, wire) => {
   if (!saved && cuts().length > cutFrames.length) cutFrames.push(frames.length);
   frames.push(structuredClone(wire.messages));
-  sizes.push(Buffer.byteLength(JSON.stringify(wire.messages)));
+  sizes.push(comparison ? comparison.inputBytes(wire) : Buffer.byteLength(JSON.stringify(wire.messages)));
   const message = assistant(reply() ?? text("Done."));
   const stream = createAssistantMessageEventStream();
   queueMicrotask(() => {
@@ -86,7 +88,7 @@ modelRuntime.streamSimple = (_, wire) => {
   return stream;
 };
 const { session } = await sdk.createAgentSession({ cwd, agentDir: cwd, modelRuntime, model,
-  thinkingLevel: "off", sessionManager: manager, settingsManager, resourceLoader, tools: ["sample", toolName] });
+  thinkingLevel: "off", sessionManager: manager, settingsManager, resourceLoader, tools: raw ? ["sample"] : ["sample", toolName] });
 const errors = [];
 const tool = (frame, id) => frame.find(message => message.role === "toolResult" && message.toolCallId === id);
 function checkPairs(frame, index) {
@@ -229,9 +231,10 @@ async function recover() {
 
 try {
   await session.bindExtensions({ onError: error => errors.push(error) });
-  assert(session.getActiveToolNames().includes(toolName), `missing ${toolName}`);
+  assert.equal(session.getActiveToolNames().includes(toolName), !raw, toolName);
   assert(!session.getActiveToolNames().includes(legacy ? "fold" : "pi_fold_context"));
-  const report = saved ? await recover() : await record();
+  const report = comparison ? await comparison.measure({ session, manager, frames, sizes, fact, decisions, result, call, text, tool,
+    respond(fn) { reply = fn; } }) : saved ? await recover() : await record();
   frames.forEach(checkPairs);
   assert.deepEqual(errors, []);
   assert.equal(networkAttempts, 0);

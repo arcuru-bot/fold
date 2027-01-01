@@ -13,6 +13,8 @@ Offline checks: `GATES=148,187,196 npm test` (clipping, nested folding and Unico
 
 ## Repeated cuts in real Pi (gate 197)
 
+For the separate offline comparison of stock, lower thresholds and raw-work activation, see [Earlier pending-mark commits](working-set.md).
+
 `GATES=197 npm test` uses the lockfile SDK. To test Pi **1.5.2** without replacing the project's dependencies, provision a separate SDK once (Node 22, npm registry or populated cache):
 
 ```sh
