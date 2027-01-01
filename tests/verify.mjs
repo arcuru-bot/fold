@@ -44,6 +44,7 @@ const settingsModule = await jiti.import(join(projectRoot, "extensions", "settin
 const measurementModule = await jiti.import(join(projectRoot, "extensions", "lib", "measurement.ts"));
 const persistenceModule = await jiti.import(join(projectRoot, "extensions", "lib", "persistence.ts"));
 const policyModule = await jiti.import(join(projectRoot, "extensions", "lib", "policy.ts"));
+const { searchHistory, readHistory } = await jiti.import(join(projectRoot, "extensions", "lib", "recall.ts"));
 
 // One synthetic deployment identity, written out in full, so every brand-derived string
 // the runtime renders is asserted against a literal rather than another derivation of
@@ -15655,6 +15656,10 @@ async function gateClipCommitRendersAndRecovers() {
   assert(!json.stableStringify(projected).includes(`deep-fact-${turn}-end`),
     "The clipped view still carries the deep bytes it claims to hide");
 
+  const [hit] = searchHistory(on.runtime.ctx.sessionManager, { query: `deep-fact-${turn}-end` });
+  assert(hit.id.startsWith(`${clip.entryId}:`));
+  assert(hit.excerpt.includes(`deep-fact-${turn}-end`));
+
   // THE RECOVERY: peek by the entry id the marker names returns the full result
   // byte-identical; the call id answers too, honouring the byte bound.
   const peek = await toolCall(on.runtime,
@@ -19597,11 +19602,77 @@ async function gateAutoCompactionOffRecovery() {
   }
 }
 
+async function gateRecall() {
+  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  const directory = await mkdtemp(join(tmpdir(), "pi-fold-recall-"));
+  try {
+    let manager = SessionManager.create(directory, directory);
+    const search = (query, limit) => searchHistory(manager, { query, limit });
+    const read = (params) => readHistory(manager, params);
+    assert.deepEqual(search("missing"), []);
+    const root = manager.appendMessage({ role: "user", content: "🐾 disk error", timestamp: 1 });
+    const call = name => ({ type: "toolCall", id: name, name, arguments: { query: "excluded" } });
+    manager.appendMessage({ role: "assistant", timestamp: 2, provider: "excluded", content: [
+      { type: "thinking", text: "excluded" }, { type: "unknown", text: "excluded" },
+      { type: "text", text: "disk", textSignature: "excluded" }, call("fold"), call("pi_fold_context"),
+      { type: "toolCall", name: "read", arguments: { path: "volume.txt" }, signature: "excluded" },
+    ] });
+    manager.appendCustomEntry("excluded", { text: "excluded" });
+    for (const role of ["system", "developer", "custom"]) manager.appendMessage({ role, content: "excluded" });
+    for (const toolName of ["fold", "pi_fold_context"]) {
+      manager.appendMessage({ role: "toolResult", toolName, toolCallId: toolName, content: "excluded" });
+    }
+    const leaf = manager.appendMessage({ role: "toolResult", toolName: "read", toolCallId: "read",
+      content: [{ type: "text", text: "DISK" }, { type: "image", data: "excluded" }], details: { value: "excluded" } });
+    manager.appendCompaction("excluded", leaf, 100);
+    const hits = search("disk error DISK");
+    assert.deepEqual(hits.map(hit => [hit.role, hit.score]), [["user", 2], ["toolResult", 1], ["assistant", 1]]);
+    assert.deepEqual(search("disk error", 2), hits.slice(0, 2));
+    assert.deepEqual(search("excluded"), []);
+    assert.equal(search("volume.txt")[0].id, hits[2].id);
+    const [{ id }, { id: through }] = hits;
+    manager = SessionManager.open(manager.getSessionFile(), directory);
+    assert.deepEqual(search("DISK error"), hits);
+    const range = read({ id, through });
+    assert.deepEqual(range.items.map(item => item.text), ["🐾 disk error", "disk\n\n[tool call: read]\n{\"path\":\"volume.txt\"}", "DISK"]);
+    const first = read({ id, through, chars: 14 });
+    assert.equal(first.items.map(item => item.text).join(""), "🐾 disk errord");
+    assert.equal(read(first.next).items[0].text, range.items[1].text.slice(1, 15));
+    for (const query of [null, " ", "a".repeat(161), "a b c d e f g h i"]) assert.throws(() => search(query));
+    for (const limit of [0, 21, 1.2]) assert.throws(() => search("disk", limit));
+    for (const params of [{ id: through, through: id }, { id, chars: 1 }, { id, chars: 16385 },
+      { id, offset: -1 }, { id, offset: 1 }, { id, offset: 99 }, { id: root }, { id: null }]) assert.throws(() => read(params));
+    manager.branch(root);
+    manager.appendMessage({ role: "user", content: "other branch", timestamp: 3 });
+    assert.deepEqual(search("disk error"), [hits[0]]);
+    assert.throws(() => read({ id: through }));
+    assert.throws(() => read({ id, through }));
+    assert.throws(() => read(first.next));
+    assert.equal(read({ id }).items[0].text, "🐾 disk error");
+    const changed = structuredClone(manager.getBranch());
+    changed[0].message.content = "changed";
+    assert.throws(() => readHistory({ getBranch: () => changed, getSessionId: () => manager.getSessionId() }, { id }));
+    assert.throws(() => readHistory({ getBranch: () => manager.getBranch(), getSessionId: () => "another" }, { id }));
+    for (let i = 0; i < 25; i++) manager.appendMessage({ role: "user", content: `row ${i}`, timestamp: i + 4 });
+    const rows = search("row", 20);
+    assert.equal(rows.length, 20);
+    const batch = read({ id, through: rows[0].id });
+    assert.equal(batch.items.length, 20);
+    assert.deepEqual([...batch.items, ...read(batch.next).items].slice(2).map(item => item.text),
+      Array.from({ length: 25 }, (_, i) => `row ${i}`));
+    return { ranked: hits.length, diskRestart: true, branchSwitch: true };
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
 // GATE 187 (issue #10): a history read must not turn native thinking blocks and
 // opaque signatures into ordinary tool-result text. Verification and restoration
 // still use the original messages, including reasoning, without changing Pi's file.
 async function gatePeekOmitsThinkingWithoutChangingSource() {
   const built = makeFixture({ turns: 8, resultChars: 1_500, chapterChars: 1_000 });
+  const diagnostic = ` ${"α".repeat(8190)}🐾\nERR[42]: device busy\r\n${"🌱".repeat(4096)} `;
+  built.messages[2].content[0].text = diagnostic;
   for (const message of built.messages) {
     if (message.role !== "assistant") continue;
     message.content.unshift(
@@ -19691,6 +19762,23 @@ async function gatePeekOmitsThinkingWithoutChangingSource() {
   assert(secondPeek.source.endsWith("### assistant"),
     "a thinking-only message leaked its signature or became invented text");
   assert.deepEqual(context.recoverFoldMessages({ ...request, foldId: second.prepared.id }).at(-1), thinkingOnly);
+  const manager = { getSessionId: () => built.sessionId, getBranch: () => [...built.entries, stateEntry(built.sessionId, parent.state)] };
+  const [hit] = searchHistory(manager, { query: "err[42]" });
+  assert(hit.excerpt.includes("ERR[42]"));
+  assert.equal(hit.excerpt, diagnostic.slice(hit.offset, hit.offset + hit.excerpt.length));
+  let requestPage = { id: hit.id };
+  let restored = "";
+  while (requestPage) {
+    const { items, next } = readHistory(manager, requestPage);
+    assert.equal(items.length, 1);
+    assert.equal(items[0].offset, restored.length);
+    assert(items[0].text.isWellFormed() && items[0].text.length > 0 && items[0].text.length <= 4096);
+    restored += items[0].text;
+    assert(restored.length <= diagnostic.length);
+    requestPage = next;
+  }
+  assert.equal(restored, diagnostic);
+  assert.deepEqual(searchHistory(manager, { query: "SYNTHETIC-THOUGHT-187 msg_synthetic_187 SYNTHETIC-REDACTED-187" }), []);
   assert.deepEqual(built.entries, originalEntries, "reading or filtering edited stored history");
   const drifted = structuredClone(built.entries);
   drifted.find(entry => entry.message.role === "assistant").message.content[0].thinking = "changed";
@@ -21422,6 +21510,7 @@ const gates = [
   [193, "Fold closure caps stay bounded and persist failures roll back", gateFoldClosurePersistenceBoundsAndRollback],
   [194, "Overflow rollback handles Pi 1.12 recoverable-length and context_edit tails", gateOverflowRollbackHandlesRecoverableLengthAndContextEdits],
   [195, "Peek skips JSON-omitted message fields such as undefined custom details", gatePeekSkipsJsonOmittedFields],
+  [196, "Recall follows the live Pi branch across restarts", gateRecall],
   [189, "The package entry is the whole deployment", gatePackageEntryIsTheWholeDeployment],
   [174, "A bounded delta run keeps the replay bounded", gateBoundedDeltaRun],
   [175, "A fold is proven once per replay", gateFoldProvenOncePerReplay],
