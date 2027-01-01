@@ -80,9 +80,7 @@ export function foldNoticeText(input: {
       "staged fold enters your window only when the commit applies it. Folded material " +
       "stays exactly recoverable through peek. A pin holds an entry raw and in view and " +
       "frees nothing toward the commit, so pinned mass makes the rest fold sooner.",
-    `Verbs: ${input.toolName} {"action":"status"} · {"action":"brief","id":"<fold-id>","brief":"..."} · ` +
-      '{"action":"reboundary","ids":[...]} · {"action":"unmark","ids":["<fold-id>"]} · ' +
-      '{"action":"pin","ids":["<entry-id>"]} · {"action":"unpin","ids":["<entry-id>"]}.',
+    `Find original messages with ${input.toolName} {"action":"search","query":"..."}.`,
   );
   const head = status.join("\n");
   // WHAT IT COULD NOT NAME, IT COUNTS (gate 136's law, and gate 115's shape one level
@@ -100,7 +98,7 @@ export function foldNoticeText(input: {
       `${fold.briefed ? ", briefed" : ""})` +
       (fold.brief ? `: ${oneLine(fold.brief, NOTICE_ROW_CHARS)}` : ""));
   const overflowText = (seated: number) =>
-    `${input.toolName} {"action":"status"} lists the other ${input.staged.length - seated}.`;
+    `${input.staged.length - seated} more staged spans omitted.`;
   let seated = entries.length;
   let list = `Staged spans: ${entries.join("; ")}.`;
   while (seated > 0 && Buffer.byteLength(`${head}\n${list}`, "utf8") > FOLD_NOTICE_BYTES) {
@@ -180,7 +178,7 @@ export function receiptLine(receipt: ContextReceipt): string {
       ? "This ran as overflow recovery: the request would not have been transmissible, and it was rebuilt rather than dropped."
       : "",
     receipt.protectedBytes
-      ? `${receipt.protectedBytes} byte(s) stay pinned; unpin releases them when the work moves on.`
+      ? `${receipt.protectedBytes} byte(s) stay pinned.`
       : "",
     receipt.note ?? "",
   ];
@@ -195,11 +193,8 @@ export function receiptBlockText(input: {
   if (!input.receipts.length) return null;
   const brand = contextBrand(input.brandNoun ?? DEFAULT_ACTIVE_CONTEXT_BRAND_NOUN);
   const header =
-    `[${brand} actions] Recent automatic context actions, newest last. Exact source remains expandable.`;
-  const verbs = `Correct any of it: ${input.toolName} ` +
-    "{\"action\":\"expand\",\"id\":\"<fold-id>\"} restores a span in place; " +
-    "{\"action\":\"reboundary\",\"id\":\"<fold-id>\"} returns a mis-cut fold to raw so you can " +
-    "fold the span you meant.";
+    `[${brand} actions] Recent automatic context actions, newest last.`;
+  const verbs = `Read source: ${input.toolName} {"action":"peek","id":"<fold-id>"}.`;
   const fixed = Buffer.byteLength(header, "utf8") + Buffer.byteLength(verbs, "utf8") + 1;
   if (fixed > CONTEXT_RECEIPT_BLOCK_BYTES) {
     return `[${brand} actions] Recent automatic context actions are unavailable this pass.`;

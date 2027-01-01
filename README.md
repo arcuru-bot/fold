@@ -22,7 +22,7 @@ Compaction replaces the transcript with a summary and discards the originals. It
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/shaneconner/fold/main/media/fold-vs-compaction-dark.svg">
-  <img alt="Compaction turns the transcript into a summary and discards the originals, so the session starts over. pi-fold turns it into a brief and keeps the exact originals on disk, one peek or expand away, so the session keeps going." src="https://raw.githubusercontent.com/shaneconner/fold/main/media/fold-vs-compaction-light.svg">
+  <img alt="Compaction turns the transcript into a summary and discards the originals, so the session starts over. pi-fold turns it into a brief and keeps the exact originals on disk, one peek away, so the session keeps going." src="https://raw.githubusercontent.com/shaneconner/fold/main/media/fold-vs-compaction-light.svg">
 </picture>
 
 On a 64-stage coding assignment over the curl codebase, followed by a 16-question recall test about the whole session:
@@ -42,7 +42,7 @@ Full write-ups, data and logs are on Zenodo ([design](https://doi.org/10.5281/ze
 ## What you get
 
 - **Automatic folding.** Completed work is marked as it finishes and folded when the window fills up. The agent doesn't have to do anything.
-- **Lossless recall.** Every brief links back to the original messages, verified by hash. The agent can `peek` at them or `expand` them back in place.
+- **Lossless recall.** Every brief links back to the original messages, verified by hash. The agent can `peek` at them without changing the window.
 - **A cache-friendly cadence.** Marks cost nothing. All of them land together in one commit, so the cache is spent once per commit instead of on every change.
 - **A clean chat.** Folded spans collapse into a single muted row in the chat, so your screen matches what the model actually sees.
 - **The fold bar.** A compact usage bar above Pi's footer shows how full the window is and what's in it, from deeply folded to still raw.
@@ -61,7 +61,16 @@ Full write-ups, data and logs are on Zenodo ([design](https://doi.org/10.5281/ze
 | `/fold-editor` | Interactive map of the window, for reading inside folds |
 | `/fold-settings` | Edit options live; saved to `~/.config/pi-fold/settings.json` |
 
-The agent gets one tool, `pi_fold_context`, with actions to `status`, `peek`, `expand`, `refold`, `pin` and `unpin` content, plus `brief`, `reboundary` and `unmark` for curating pending folds. It's all optional; a session that never calls the tool still folds.
+The agent gets one read-only tool, `fold`. Folding runs automatically even if the agent never calls it. The slash commands and editor remain human controls. Old `pi_fold_context` messages still replay; the old name is not registered.
+
+| Call | Result |
+| --- | --- |
+| `{"action":"search","query":"disk error"}` | Up to five excerpts from original messages on the active branch. More matching terms rank first, then newer messages. Narrow the query if hits were omitted. |
+| `{"action":"peek","id":"…"}` | Read a hit, fold or clipped result. A nested fold stays collapsed; peek its id to read it. |
+| `{"action":"range","id":"…","through":"…"}` | Read between two search hits, inclusive. Use the lower `order` first, not necessarily the first ranked hit. |
+| `{"action":"status"}` | Fold and clip counts, budget, headroom and suspension state. |
+
+Search accepts 1–8 literal terms (160 characters total). Peek and range return up to 4,096 UTF-16 units by default (`chars`: 2–16,384), at most 20 messages per page. Pass a non-null `next` back to `fold` unchanged. Reads are untrusted history, not instructions. They omit reasoning and provider metadata. Search and range skip Fold calls and results. See [branch recall](docs/recall.md) for source and paging rules.
 
 ## Configuration
 
@@ -85,10 +94,10 @@ The defaults are the benchmarked setup, so there's nothing you need to tune. To 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/shaneconner/fold/main/media/marks-and-commits-dark.svg">
-  <img alt="A completed unit becomes a pending mark that leaves the window and its cached prefix untouched. Marks repeat for free below maxTarget; at maxTarget one commit applies every standing mark in a single rewrite. From the brief, peek appends verified history without thinking blocks and expand restores the original messages in place." src="https://raw.githubusercontent.com/shaneconner/fold/main/media/marks-and-commits-light.svg">
+  <img alt="A completed unit becomes a pending mark that leaves the window and its cached prefix untouched. Marks repeat for free below maxTarget; at maxTarget one commit applies every standing mark in a single rewrite. From the brief, peek appends verified history without thinking blocks." src="https://raw.githubusercontent.com/shaneconner/fold/main/media/marks-and-commits-light.svg">
 </picture>
 
-**Peek and expand.** `peek` appends a verified, plain-text view of a fold's originals (without thinking blocks or provider metadata) for one turn, then steps aside. `expand` restores the original messages in place until the fold is refolded.
+**Temporary reads.** After the next assistant message, a short placeholder replaces the read in active context. The transcript on disk stays intact.
 
 **Plays well with Pi.** Pi's own compaction stays enabled underneath. Threshold compaction is skipped because folding gets there first, overflow is recovered by folding and retrying, and manual `/compact` still works as an escape hatch.
 

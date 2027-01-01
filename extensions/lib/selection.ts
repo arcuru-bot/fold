@@ -29,6 +29,8 @@ import {
 import {
   ACTIVE_CONTEXT_POLICY,
   DEFAULT_ACTIVE_CONTEXT_TOOL_NAME,
+  briefToolName,
+  isContextTool,
 } from "./policy.ts";
 import type {
   ActiveContextSnapshot,
@@ -315,7 +317,7 @@ export function peekedSourceFoldIds(
     const item = exactMapped(snapshot, ref);
     if (!item) return null;
     const call = resultCall(snapshot, item.index, true);
-    if (!call || call.name !== snapshot.toolName) return null;
+    if (!call || !isContextTool(call.name, snapshot.toolName)) return null;
     const args = toolCallArguments(snapshot, call.assistantIndex, call.id);
     if (!args || typeof args !== "object" || Array.isArray(args)) return null;
     const record = args as Record<string, unknown>;
@@ -351,12 +353,12 @@ export function automaticToolBrief(snapshot: ActiveContextSnapshot, candidate: F
   const first = calls[0];
   const factualValue = (value: string, maximum: number): string => oneLine(
     value
-      .replace(new RegExp(snapshot.toolName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "active-context service")
+      .replace(new RegExp(briefToolName(snapshot.toolName).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), "active-context service")
       .replace(/[\u0000-\u001f\u007f]+/g, " "),
     maximum,
   );
   const factualBriefValue = (value: string): string => factualValue(value, 120);
-  const factualToolName = (name: string): string => name.toLowerCase() === snapshot.toolName.toLowerCase()
+  const factualToolName = (name: string): string => isContextTool(name.toLowerCase(), snapshot.toolName.toLowerCase())
     ? "active-context status inspection"
     : factualBriefValue(name);
   const args = toolCallArguments(snapshot, first.assistantIndex, first.id);
@@ -407,7 +409,7 @@ export function deterministicConsolidationBrief(
   snapshot?: ActiveContextSnapshot,
 ): string {
   const byId = foldMap(state);
-  const escapedToolName = toolName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escapedToolName = briefToolName(toolName).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const sanitize = (value: string): string => value
     .replace(new RegExp(escapedToolName, "gi"), "active-context service")
     .replace(/\s+/g, " ")
@@ -496,16 +498,16 @@ export function pinnedChildFold(
   return null;
 }
 
-export function pinnedNestingRefusal(pinned: ActiveFold, toolName: string): string {
+export function pinnedNestingRefusal(pinned: ActiveFold): string {
   return `fold refused: ${pinned.id} is pinned, and nesting it would hide context you asked to keep. ` +
-    `Release it with ${toolName} {"action":"unpin","ids":["${pinned.id}"]} first, ` +
+    "Unpin it in /fold-editor first, " +
     "or name a span that stops at its boundary.";
 }
 
 export function foldedSpanRefusal(ownerId: string, subject: string, toolName: string): string {
   return `fold refused: ${subject} is already folded inside ${ownerId}, so there is nothing ` +
-    `left to fold there. Read it with ${toolName} {"action":"peek","id":"${ownerId}"}, restore it ` +
-    `with ${toolName} {"action":"expand","id":"${ownerId}"}, or name a span that reaches past it.`;
+    `left to fold there. Read it with ${toolName} {"action":"peek","id":"${ownerId}"}, ` +
+    "restore it in /fold-editor, or name a span that reaches past it.";
 }
 
 export function partsForRange(
@@ -1060,7 +1062,7 @@ export function manualFoldCandidate(
     const parts: FoldPart[] = selected.map((item) => ({ kind: "fold", foldId: item.fold!.id }));
     const refs = candidateSourceRefs(parts, state);
     const pinnedChild = pinnedChildFold(parts, state, snapshot);
-    if (pinnedChild) throw new Error(pinnedNestingRefusal(pinnedChild, snapshot.toolName));
+    if (pinnedChild) throw new Error(pinnedNestingRefusal(pinnedChild));
     if (blocked(refs)) throw new Error("Manual consolidation contains protected evidence");
     return bounded({ kind: "consolidation", parts, sourceRefs: refs });
   }
@@ -1076,7 +1078,7 @@ export function manualFoldCandidate(
       : `Fold span partially overlaps ${cut.map((root) => root.fold.id).join(", ")}`);
   }
   const swallowedPin = pinnedChildFold(parts, state, snapshot);
-  if (swallowedPin) throw new Error(pinnedNestingRefusal(swallowedPin, snapshot.toolName));
+  if (swallowedPin) throw new Error(pinnedNestingRefusal(swallowedPin));
   const refs = candidateSourceRefs(parts, state);
   if (blocked(refs)) throw new Error("Manual chapter contains fresh, unfinished, unmatched, unmapped, or protected evidence");
   return bounded({ kind: "chapter", parts, sourceRefs: refs });
@@ -1152,7 +1154,7 @@ export function deterministicChapterBrief(
     composed = compose(kept - 1);
   }
   const escapeName = (name: string) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  composed = composed.replace(new RegExp(escapeName(toolName), "gi"), "active-context service");
+  composed = composed.replace(new RegExp(escapeName(briefToolName(toolName)), "gi"), "active-context service");
   if (usefulBrief(composed, ACTIVE_CONTEXT_POLICY.maxBriefChars, toolName)) return composed;
   return `Folded ${refs.length} exact messages from this span's complete turns.`;
 }

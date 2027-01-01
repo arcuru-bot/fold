@@ -4,7 +4,7 @@ import {
   isPlainRecord,
   stableStringify,
 } from "../json.ts";
-import { ACTIVE_CONTEXT_POLICY, DEFAULT_ACTIVE_CONTEXT_TOOL_NAME } from "./policy.ts";
+import { ACTIVE_CONTEXT_POLICY, briefToolName, DEFAULT_ACTIVE_CONTEXT_TOOL_NAME } from "./policy.ts";
 import { structurallyValidBriefWithin, usefulBriefWithin } from "./brief-text.ts";
 import type { ActiveContextState } from "./policy.ts";
 
@@ -186,7 +186,7 @@ export function usefulBrief(
   maximum = ACTIVE_CONTEXT_POLICY.maxBriefChars,
   toolName = DEFAULT_ACTIVE_CONTEXT_TOOL_NAME,
 ): value is string {
-  return usefulBriefWithin(value, maximum, toolName);
+  return usefulBriefWithin(value, maximum, briefToolName(toolName));
 }
 
 export function structurallyValidBrief(value: unknown, maximum = ACTIVE_CONTEXT_POLICY.maxBriefChars): value is string {

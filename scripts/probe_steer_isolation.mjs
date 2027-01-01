@@ -72,7 +72,7 @@ const planPath = planFlag >= 0
 const planBasename = planPath.split("/").pop();
 const plan = JSON.parse(readFileSync(planPath, "utf8"));
 const expectedTools = {
-  pifold: ["bash", "edit", "pi_fold_context", "read", "write"],
+  pifold: ["bash", "edit", "fold", "read", "write"],
   native: ["bash", "edit", "read", "write"],
 };
 for (const arm of ["pifold", "native"]) {

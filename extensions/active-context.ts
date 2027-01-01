@@ -105,8 +105,8 @@ import {
 import type { MaterializedStatePersistence } from "./lib/persistence.ts";
 import {
   activeContextSource,
-  ACTIVE_CONTEXT_POLICY,
-  ACTIVE_CONTEXT_TOOL_ACTIONS,
+  INTERNAL_CONTEXT_ACTIONS,
+  isContextTool,
   resolveNoticeLeadShare,
   EDITOR_DETAIL_PAGE_CHARS,
   EDITOR_ROW_PREVIEW_CHARS,
@@ -142,7 +142,6 @@ import type {
   ActiveContextStateWireV2,
   ActiveContextThresholds,
   ActiveFold,
-  ActiveContextToolAction,
   BriefProvenance,
   FoldCandidate,
   FoldKind,
@@ -212,7 +211,8 @@ import type {
   ContextEventKind,
   ProjectionChange,
 } from "./lib/instrumentation.ts";
-import { buildActiveContextCommands, buildActiveContextTool } from "./lib/tool-surface.ts";
+import { buildActiveContextCommands, buildActiveContextTool, type ToolHandler } from "./lib/tool-surface.ts";
+import { recallToolResult } from "./lib/recall-tool.ts";
 import { buildFoldEditorData, FoldEditorView } from "./lib/editor-ui.ts";
 import { publishLiveSettings } from "./lib/live-settings.ts";
 import {
@@ -317,8 +317,7 @@ export function registerActiveContext(pi: any, options: {
    *  goes out with the runtime's own words, which drew 14, 14, 9 and 8 correct against
    *  the soliciting condition's 3. true states the window's status once per approach to a
    *  commit: where the commit fires, how far away it is, what is staged, what that frees,
-   *  what is pinned and what the pin costs, with the verbs listed and no argument made
-   *  for any of them. Either way the agent verbs stay on the tool. */
+   *  what is pinned and what the pin costs. The agent tool stays read-only. */
   preCommitNotice?: boolean;
   /** HOW FAR BEFORE THE COMMIT THE NOTICE SPEAKS (2026-08-30, Shane), as a share of the
    *  serving budget below maxTarget; default DEFAULT_NOTICE_LEAD_SHARE 0.10. A DISTANCE
@@ -333,6 +332,7 @@ export function registerActiveContext(pi: any, options: {
   palette?: FoldBarPalette;
 }): {
   projectionCandidates: (ctx: any) => Array<Record<string, unknown>>;
+  executeInternal: ToolHandler;
 } {
   const toolName = options.toolName ?? DEFAULT_ACTIVE_CONTEXT_TOOL_NAME;
   const toolLabel = options.toolLabel ?? DEFAULT_ACTIVE_CONTEXT_TOOL_LABEL;
@@ -434,8 +434,7 @@ export function registerActiveContext(pi: any, options: {
   const nativeReceiptEntryType = `${entryNamespace}-native-compaction-receipt`;
   const contextEventEntryType = `${entryNamespace}-context-event`;
   const nativeDecisionEntryType = `${entryNamespace}-native-compaction-decision`;
-  const allowedToolActions: readonly ActiveContextToolAction[] = ACTIVE_CONTEXT_TOOL_ACTIONS;
-  const allowedToolActionSet = new Set<string>(allowedToolActions);
+  const internalActions = new Set<string>(INTERNAL_CONTEXT_ACTIONS);
 
   type AutomaticFailureState = {
     key: string;
@@ -1463,6 +1462,15 @@ export function registerActiveContext(pi: any, options: {
     let startupSnapshot: ActiveContextSnapshot | null = null;
     let aheadReceiptRevision: number | null = null;
     const branchEntries = [...ctx.sessionManager.getBranch()];
+    ephemeralPeeks.clear();
+    for (const entry of branchEntries) {
+      const message = ownValue(entry, "message");
+      const callId = ownValue(message, "toolCallId");
+      if (ownValue(message, "role") === "toolResult" && isContextTool(ownValue(message, "toolName"), toolName) &&
+          ownValue(ownValue(message, "details"), "ephemeral") && typeof callId === "string") {
+        ephemeralPeeks.add(callId);
+      }
+    }
     const restoredMessages = piContextMessages(ctx);
     try {
       restoredPersistence = materializeStatePersistence(
@@ -2849,7 +2857,7 @@ export function registerActiveContext(pi: any, options: {
       const message = body[index];
       const callId = ownValue(message, "toolCallId");
       if (ownValue(message, "role") !== "toolResult" || typeof callId !== "string" ||
-        !ephemeralPeeks.has(callId)) continue;
+        !isContextTool(ownValue(message, "toolName"), toolName) || !ephemeralPeeks.has(callId)) continue;
       const details = ownValue(message, "details");
       if (details && typeof ownValue(details, "projection") === "string") continue;
       const answered = body.slice(index + 1).some((later) =>
@@ -3441,7 +3449,7 @@ export function registerActiveContext(pi: any, options: {
     ladder.lastAutomaticAction = { kind: "epoch-commit", foldIds: [], sourceIds: [], epoch };
     ladder.pendingContextNote =
       `A commit epoch applied ${result.applied.length} pending mark(s) in one rewrite; ` +
-      "exact evidence remains expandable.";
+      "read the originals with peek.";
     await persist(ctx);
     noteAutomaticReceipt(snapshot, ladder.lastAutomaticAction, epoch);
     return epoch;
@@ -4535,7 +4543,7 @@ export function registerActiveContext(pi: any, options: {
         throw new Error(
           `protect refused: these pins would hold ${Math.round(prospectiveShare * 100)}% of the ` +
           `working window raw, past the ${Math.round(MAX_PINNED_SHARE * 100)}% pinned-share cap. ` +
-          'Release earlier pins with {"action":"unpin","ids":["<entry-id>"]} first; ' +
+          "Release earlier pins with unpin in /fold-editor first; " +
           "folding keeps entries exactly recoverable without pinning them.");
       }
     }
@@ -4700,7 +4708,7 @@ export function registerActiveContext(pi: any, options: {
     if (Object.prototype.hasOwnProperty.call(RETIRED_TOOL_ACTIONS, action)) {
       throw new Error(RETIRED_TOOL_ACTIONS[action]);
     }
-    if (!allowedToolActionSet.has(action)) {
+    if (!internalActions.has(action)) {
       throw new Error(`${toolName} action '${action}' is not enabled in this runtime`);
     }
     if (action === "status" && !lifecycle.latestSnapshot) {
@@ -5096,8 +5104,7 @@ export function registerActiveContext(pi: any, options: {
         throw new Error(
           `${id} is a standing fold, not a pending one, so its brief is already in your ` +
           "window and rewriting it would rewrite the projection from that placeholder on. " +
-          `Read it with ${toolName} {"action":"peek","id":"${id}"}, or re-cut the span with ` +
-          `${toolName} {"action":"reboundary","ids":[...]} if the boundary is wrong.`,
+          `Read it with ${toolName} {"action":"peek","id":"${id}"}, or inspect it in /fold-editor.`,
         );
       }
       const held = pendingMarks(persistence.state!);
@@ -5147,7 +5154,27 @@ export function registerActiveContext(pi: any, options: {
     }
     throw new Error(`Unknown ${toolName} action '${action}'`);
   };
-  const toolHandler = async (
+  const executeRead = async (params: Record<string, unknown>, _signal: AbortSignal | undefined, ctx: any) => {
+    if (lifecycle.shuttingDown) throw new Error("Active-context runtime is shut down");
+    const result = recallToolResult(params, ctx.sessionManager, persistence.state, toolName);
+    const action = ownValue(params, "action");
+    const capacity = currentCapacity(ctx);
+    const details = { action, ephemeral: true, ...result, ...(action === "status" ? {
+      budgetTokens: capacity.budgetTokens, headroomTokens: capacity.headroomTokens,
+      automaticSuspended: ladder.automaticFailure !== null,
+    } : {}) };
+    const text = JSON.stringify(details);
+    if (action !== "status" && !admissionVerdict({
+      requestedBytes: Buffer.byteLength(text), capacity, bytesPerToken: ESTIMATED_BYTES_PER_TOKEN,
+    }).admitted) {
+      throw new Error("Not enough context. Try fewer chars on peek/range or a narrower search.");
+    }
+    return { content: [{ type: "text", text }], details };
+  };
+
+  // Share serialization and instrumentation, never dispatch privileges. The
+  // internal controller is used by offline diagnostics, not registered with Pi.
+  const queuedHandler = (execute: typeof executeAction): ToolHandler => async (
     toolCallId: string,
     params: Record<string, unknown>,
     signal: AbortSignal,
@@ -5155,7 +5182,7 @@ export function registerActiveContext(pi: any, options: {
     ctx: any,
   ): Promise<unknown> => {
     const operation = ladder.actionQueue.then(async () => {
-      const action = String(params?.action ?? "");
+      const action = String(ownValue(params, "action") ?? "");
       curation.contextCalls += 1;
       const attempt = (ok: boolean, error: string | null, corrections: Array<Record<string, unknown>>) => {
         const record = emit("context.attempt", {
@@ -5165,7 +5192,7 @@ export function registerActiveContext(pi: any, options: {
           tool_call_id: toolCallId,
           corrections_applied: corrections.length,
           arguments_sha256: sha256Value(params ?? {}),
-          ...(action === "peek" ? { ephemeral: peekIsEphemeral(params) } : {}),
+          ...(execute === executeRead ? { ephemeral: true } : action === "peek" ? { ephemeral: peekIsEphemeral(params) } : {}),
         });
         for (const correction of corrections) {
           const from = denseOwnArrayValues(ownValue(correction, "from")) ?? [];
@@ -5182,10 +5209,10 @@ export function registerActiveContext(pi: any, options: {
         }
       };
       try {
-        const result = await executeAction(params, signal, ctx);
+        const result = await execute(params, signal, ctx);
         const corrections = denseOwnArrayValues(ownValue(ownValue(result, "details"), "corrections"));
         attempt(true, null, (corrections ?? []) as Array<Record<string, unknown>>);
-        if (action === "peek" && peekIsEphemeral(params)) ephemeralPeeks.add(toolCallId);
+        if (execute === executeRead || (action === "peek" && peekIsEphemeral(params))) ephemeralPeeks.add(toolCallId);
         return result;
       } catch (error) {
         attempt(false, error instanceof Error ? error.message : String(error), []);
@@ -5286,7 +5313,7 @@ export function registerActiveContext(pi: any, options: {
             // had just applied forty (Shane, 2026-09-03, session 01a06746: 378,216 tokens to
             // 97,577 with the notice saying nothing happened).
             ? `Committed ${ownValue(committed, "appliedMarks") ?? 0} mark(s)${topUp ? " with automatic top-up" : ""}. ` +
-              "Exact source remains expandable."
+              "Inspect the source in /fold-editor."
             : "Nothing to commit: no staged mark could apply (pinned or already-folded spans hold).",
           "info",
         );
@@ -5327,7 +5354,7 @@ export function registerActiveContext(pi: any, options: {
       ladder.pendingManual = false;
       ladder.automaticFailure = null;
       ladder.pendingContextNote =
-        `User rescue folded stale context under ${preparedFold.id}; exact source remains expandable.`;
+        `User rescue folded stale context under ${preparedFold.id}; peek by id to read it.`;
       ladder.lastAutomaticAction = {
         kind: "user-rescue-fold",
         foldIds: [preparedFold.id],
@@ -5336,7 +5363,7 @@ export function registerActiveContext(pi: any, options: {
       updateStatus(ctx);
       safeNotify(
         ctx,
-        `Folded ${preparedFold.fold.sourceChars} bytes into ${preparedFold.id}. Exact source remains expandable.`,
+        `Folded ${preparedFold.fold.sourceChars} bytes into ${preparedFold.id}. Inspect it in /fold-editor.`,
         "info",
       );
     });
@@ -5619,13 +5646,7 @@ export function registerActiveContext(pi: any, options: {
   pi.registerTool(buildActiveContextTool({
     name: toolName,
     label: toolLabel,
-    allowedActions: allowedToolActions,
-    fullSurface: true,
-    maxBriefChars: ACTIVE_CONTEXT_POLICY.agentBriefReserve,
-    statusDetails: ["fold_candidates", "tree", "folds", "objects"],
-    minPeekSliceBytes: PEEK_MIN_SLICE_BYTES,
-    defaultPeekBytes: PEEK_DEFAULT_MAX_BYTES,
-    handler: toolHandler,
+    handler: queuedHandler(executeRead),
   }));
   for (const command of buildActiveContextCommands({
     statusName: commandNames.status,
@@ -5655,5 +5676,5 @@ export function registerActiveContext(pi: any, options: {
     foldBar.requestRender?.();
   });
 
-  return { projectionCandidates };
+  return { projectionCandidates, executeInternal: queuedHandler(executeAction) };
 }

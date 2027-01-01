@@ -397,7 +397,7 @@ let inputChars = 0;
 const allSpanLiterals = emptyLiterals();
 const host = makeHost(working, () => occupancy);
 registerEvidenceIngestion(host.pi);
-registerActiveContext(host.pi, { providerInputBudget: budget });
+const { executeInternal } = registerActiveContext(host.pi, { providerInputBudget: budget });
 await host.handlers.get("session_start")?.({}, host.ctx);
 const messages = [];
 
@@ -725,7 +725,8 @@ if (verifyRecoverable) {
   messages.push(settleCarrier);
   await host.handlers.get("message_end")?.({ message: settleCarrier }, host.ctx);
   await settle();
-  const tool = host.tools.get(TOOL_NAME);
+  // Offline verification needs the diagnostic forest and unrestricted source view,
+  // not the compact model tool used by retroMarkAgent above.
   const back = emptyLiterals();
   const finalVisible = emptyLiterals();
   for (const message of (await host.handlers.get("context")({ messages }, host.ctx))?.messages ?? []) {
@@ -748,7 +749,7 @@ if (verifyRecoverable) {
   const FOLD_ID = /fold_[0-9a-f]{8,}/g;
   const queue = [];
   try {
-    const status = await tool.execute("verify-status", { action: "status", detail: "folds" },
+    const status = await executeInternal("verify-status", { action: "status", detail: "folds" },
       new AbortController().signal, () => {}, host.ctx);
     for (const id of resultText(status).match(FOLD_ID) ?? []) if (!seen.has(id)) queue.push(id);
     // Breadth first over the whole forest: peeking serves ONE level, so a fold nested inside
@@ -759,7 +760,7 @@ if (verifyRecoverable) {
       if (seen.has(id)) continue;
       seen.add(id);
       try {
-        const out = await tool.execute(`verify-peek-${peeked}`,
+        const out = await executeInternal(`verify-peek-${peeked}`,
           { action: "peek", id, bytes: PEEK_VERIFY_BYTES, ephemeral: true },
           new AbortController().signal, () => {}, host.ctx);
         peeked += 1;

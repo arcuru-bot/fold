@@ -31,8 +31,8 @@ const REFUSED_OPTIONS = Object.freeze({
     + "store's job and folding is the rotation half, so a second unused memory surface was the "
     + "bloat the KISS rule exists to remove. Sealed state carrying it still loads, entries dropped",
   guidance: "deleted 2026-08-23: it switched the copy that taught the agent to " +
-    "CHOOSE SPANS, and the agent does not choose spans. The runtime cuts at the frontier and " +
-    "the agent annotates what it cut, so the guidance it switched is replaced wholesale by " +
+    "CHOOSE SPANS, and the agent does not choose spans. The runtime cuts automatically. " +
+    "The guidance it switched is replaced by " +
     "the pre-commit notice. That notice has its own option, preCommitNotice, which defaults " +
     "false: the deterministic shape is what the campaign measured",
   postFoldNotice: "renamed preCommitNotice on 2026-08-30, and the carrier it switches has " +
@@ -40,7 +40,7 @@ const REFUSED_OPTIONS = Object.freeze({
     "unbriefed folds, and it STATES the window's status rather than asking the model for " +
     "briefs, which sol-20260826-full2 scored at 3 correct against 9 wrong. The default is " +
     "still false; noticeLeadShare sets how far ahead of the commit it speaks",
-  toolName: "the deployment identity is hardwired to pi-fold: the tool is pi_fold_context",
+  toolName: "the deployment identity is hardwired to pi-fold: the tool is fold",
   toolLabel: "the deployment identity is hardwired to pi-fold",
   brandNoun: "the deployment identity is hardwired to pi-fold",
   entryTypePrefix: "the deployment identity is hardwired to pi-fold: durable state lives " +
@@ -76,7 +76,8 @@ export function registerPiFold(pi, options = {}) {
     }
   }
   registerEvidenceIngestion(pi);
-  return registerActiveContext(pi, options);
+  const { projectionCandidates } = registerActiveContext(pi, options);
+  return { projectionCandidates };
 }
 
 // THE PACKAGE ENTRY IS THE WHOLE DEPLOYMENT (issue #18, 2026-11-14). Pi loads this default

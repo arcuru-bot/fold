@@ -96,6 +96,8 @@ async function projectionModules() {
     return {
       activeContext,
       buildActiveContextTool: toolSurface.buildActiveContextTool,
+      recallToolResult: (await createJiti(import.meta.url)
+        .import(join(PROJECT, "extensions", "lib", "recall-tool.ts"))).recallToolResult,
       convertToLlm: messagesModule.convertToLlm,
     };
   })();
@@ -222,6 +224,8 @@ async function branchLane(identity, modules) {
   const foldedSnapshot = snapshot(activeContext, sessionId, built);
   const foldedMessages = activeContext.projectActiveContext(foldedSnapshot, foldedState);
 
+  // Replay a historical edit pair to measure prefix reuse; these calls are
+  // transcript fixtures, not actions on the current read-only tool.
   built.add({
     role: "assistant",
     content: [{
@@ -278,12 +282,9 @@ async function branchLane(identity, modules) {
   assertProbe(rawMessages.slice(targetIndex + 1).every((message, index) =>
     itemEqual(message, foldedMessages[targetIndex + 1 + index])),
   "Material after the real fold changed before the later request tail");
-  const peekDetails = activeContext.peekFoldSource({
-    foldId: prepared.id,
-    state: foldedState,
-    entries: built.entries,
-    sessionId,
-  });
+  const peekDetails = modules.recallToolResult({ action: "peek", id: prepared.id }, {
+    getBranch: () => built.entries, getSessionId: () => sessionId,
+  }, foldedState, activeContext.DEFAULT_ACTIVE_CONTEXT_TOOL_NAME);
   const peekResult = activeContext.toolPayload(peekDetails);
   assertProbe(typeof peekDetails.sourceSha256 === "string" &&
     peekDetails.sourceSha256.length === 64,
@@ -404,12 +405,6 @@ function projectionTools(modules) {
     buildActiveContextTool({
       name: activeContext.DEFAULT_ACTIVE_CONTEXT_TOOL_NAME,
       label: activeContext.DEFAULT_ACTIVE_CONTEXT_TOOL_LABEL,
-      allowedActions: activeContext.ACTIVE_CONTEXT_TOOL_ACTIONS,
-      fullSurface: true,
-      maxBriefChars: activeContext.ACTIVE_CONTEXT_POLICY.maxBriefChars,
-      statusDetails: ["fold_candidates", "tree", "folds", "objects"],
-      minPeekSliceBytes: activeContext.PEEK_MIN_SLICE_BYTES,
-      defaultPeekBytes: activeContext.PEEK_DEFAULT_MAX_BYTES,
       handler: execute,
     }),
   ];

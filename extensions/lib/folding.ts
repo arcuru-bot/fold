@@ -46,6 +46,7 @@ import {
 } from "./persistence.ts";
 import {
   ACTIVE_CONTEXT_POLICY,
+  isContextTool,
   activeContextBrand,
   activeContextSource,
   CONTEXT_STATUS_RESPONSE_BYTES,
@@ -780,8 +781,8 @@ export function foldPlaceholder(fold: ActiveFold, state: ActiveContextState, sna
     foldBrief(fold, state),
     `Topology: kind=${fold.kind}; parent=${parent}; children=${childFoldIds(fold).length}; ` +
       `previous=${navigation.previous ?? "none"}; next=${navigation.next ?? "none"}.`,
-    `Expand exactly: ${snapshot.toolName} {"action":"expand","id":"${fold.id}"}`,
-    `List/page exactly: ${snapshot.toolName} {"action":"status"}`,
+    `Read: ${snapshot.toolName} {"action":"peek","id":"${fold.id}"}`,
+    `Search originals: ${snapshot.toolName} {"action":"search","query":"..."}`,
   ].join("\n");
 }
 
@@ -885,7 +886,7 @@ export function pinnedPeekMass(
   for (const message of snapshot.messages) {
     if (messageRole(message) !== "assistant") continue;
     for (const part of denseOwnArrayValues(ownValue(message, "content")) ?? []) {
-      if (ownValue(part, "type") !== "toolCall" || ownValue(part, "name") !== snapshot.toolName) continue;
+      if (ownValue(part, "type") !== "toolCall" || !isContextTool(ownValue(part, "name"), snapshot.toolName)) continue;
       const callId = ownValue(part, "id");
       const args = ownValue(part, "arguments");
       const foldId = ownValue(args, "id");
@@ -988,7 +989,7 @@ function applyToolClips(
       toolCallId: callId,
       toolName: (message as { toolName?: unknown }).toolName,
       content: [{ type: "text", text: `${head}\n... [${hidden} more chars clipped; ` +
-        `{"action":"peek","id":"${clip.entryId}"} returns the full result]` }],
+        `${snapshot.toolName} {"action":"peek","id":"${clip.entryId}"} reads the result]` }],
       isError: (message as { isError?: unknown }).isError ?? false,
       details: { projection: "tool-clip" },
       timestamp: (message as { timestamp?: unknown }).timestamp,
@@ -1331,7 +1332,7 @@ export function projectionSlateCandidates(
       horizon: "working",
       source_id: fold.id,
       source_version: fold.sourceSha256,
-      route: { tool: snapshot.toolName, arguments: { action: "expand", id: fold.id } },
+      route: { tool: snapshot.toolName, arguments: { action: "peek", id: fold.id } },
       token_cost: Math.max(1, Math.ceil(replacementBytes / 4)),
       expansion_cost: Math.max(1, Math.ceil(sourceBytes / 4)),
       rank,
@@ -1571,7 +1572,7 @@ function historyBlock(block: unknown, counter: { thinking: number }): string | n
   }
   if (type === "image") {
     const mime = ownValue(block, "mimeType");
-    return `[image${typeof mime === "string" ? `: ${mime}` : ""}; expand restores it]`;
+    return `[image${typeof mime === "string" ? `: ${mime}` : ""}; omitted]`;
   }
   return isJsonOmittedValue(block) ? "null" : stableStringify(block);
 }

@@ -215,11 +215,12 @@ function median(values) {
 // (d) Voluntary-fold share plus expand/protect usage. Attribution is the soak's: a fold is
 // model-origin when a context tool call with action "fold" produced exactly that fold id.
 function curation({ entries, foldRecords, contextToolName, workerEvents = [], workerReport = null }) {
-  const calls = entries.flatMap(messageToolCalls).filter((call) => call.name === contextToolName);
+  const contextTools = new Set([contextToolName, "pi_fold_context"]);
+  const calls = entries.flatMap(messageToolCalls).filter((call) => contextTools.has(call.name));
   const resultsByCallId = new Map();
   for (const entry of entries) {
     const message = entry?.type === "message" ? entry.message : null;
-    if (message?.role === "toolResult" && message.toolName === contextToolName) {
+    if (message?.role === "toolResult" && contextTools.has(message.toolName)) {
       resultsByCallId.set(message.toolCallId, message);
     }
   }
@@ -240,7 +241,7 @@ function curation({ entries, foldRecords, contextToolName, workerEvents = [], wo
   // attempt records observe different failure surfaces (a schema-rejected call never
   // reaches the runtime), so the join is by tool_call_id, never by order or clock.
   const modelEmitted = workerEvents.filter((row) => row?.kind === "tool-call" &&
-    row.details?.toolName === contextToolName);
+    contextTools.has(row.details?.toolName));
   const attemptRows = entries
     .filter((entry) => entry?.type === "custom" && typeof entry.customType === "string" &&
       entry.customType.endsWith(CONTEXT_EVENT_SUFFIX) && entry.data?.kind === "context.attempt")

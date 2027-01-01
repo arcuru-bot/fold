@@ -1,6 +1,17 @@
 import type { EvidenceRef } from "../json.ts";
 
-export const DEFAULT_ACTIVE_CONTEXT_TOOL_NAME = "pi_fold_context";
+export const DEFAULT_ACTIVE_CONTEXT_TOOL_NAME = "fold";
+export const LEGACY_CONTEXT_TOOL_NAME = "pi_fold_context";
+
+// A persisted tool call keeps its original name. Never register the alias.
+export function isContextTool(name: unknown, current = DEFAULT_ACTIVE_CONTEXT_TOOL_NAME): boolean {
+  return name === current || name === LEGACY_CONTEXT_TOOL_NAME;
+}
+
+// The new name is also an ordinary noun, including in our own generated briefs.
+export function briefToolName(name: string): string {
+  return name === DEFAULT_ACTIVE_CONTEXT_TOOL_NAME ? LEGACY_CONTEXT_TOOL_NAME : name;
+}
 export const DEFAULT_ACTIVE_CONTEXT_ENTRY_TYPE_PREFIX = "pi-fold-active-context";
 export const DEFAULT_ACTIVE_CONTEXT_TOOL_LABEL = "pi-fold Active Context";
 export const DEFAULT_ACTIVE_CONTEXT_BRAND_NOUN = "pi-fold";
@@ -78,7 +89,8 @@ export function resolveNoticeLeadShare(value: unknown): number {
  */
 export const MAX_FRONTIER_CUTS_PER_PASS = 8;
 
-export const ACTIVE_CONTEXT_TOOL_ACTIONS = Object.freeze([
+export const ACTIVE_CONTEXT_TOOL_ACTIONS = Object.freeze(["search", "peek", "range", "status"] as const);
+export const INTERNAL_CONTEXT_ACTIONS = Object.freeze([
   "status", "peek", "brief", "expand", "refold", "pin", "unpin",
   "reboundary", "unmark",
 ] as const);
@@ -407,7 +419,7 @@ export function peekIsEphemeral(params: Record<string, unknown> | undefined | nu
   return params?.ephemeral !== false;
 }
 
-export const PEEK_READ_ONLY_CONTEXT_ACTIONS: ReadonlySet<string> = new Set(["status", "peek", "recall"]);
+export const PEEK_READ_ONLY_CONTEXT_ACTIONS: ReadonlySet<string> = new Set([...ACTIVE_CONTEXT_TOOL_ACTIONS, "recall"]);
 
 /** "user" is a mark laid down by the human through /fold-editor; it stages and
  *  commits through the same validated path as an agent mark and counts toward the

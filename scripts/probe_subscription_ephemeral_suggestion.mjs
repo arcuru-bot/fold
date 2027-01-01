@@ -75,7 +75,7 @@ export function ephemeralSuggestionCarrier({ marker, foldId }) {
     role: "custom",
     customType: "pi-fold-ephemeral-suggestion-probe",
     content: `${marker}. Potentially relevant exact evidence is folded under ${foldId}. ` +
-      "If the current task needs a fact not present in its brief, use pi_fold_context " +
+      "If the current task needs a fact not present in its brief, use fold " +
       `{"action":"peek","id":"${foldId}"}. Otherwise ignore this note. ` +
       "This projection-only note is available for this request only.",
     display: false,
@@ -236,7 +236,7 @@ export function correctPeekCall(message, foldId) {
   const calls = assistantToolCalls(message);
   if (calls.length !== 1) return null;
   const [call] = calls;
-  return call.name === "pi_fold_context" && call.arguments?.action === "peek" &&
+  return call.name === "fold" && call.arguments?.action === "peek" &&
     call.arguments?.id === foldId ? call : null;
 }
 

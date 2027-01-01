@@ -22,7 +22,7 @@
 // names the exceptions, so the harness carries no list at all and the arm under
 // measurement runs the shipped law rather than a harness-only variant of it.
 export const PI_FOLD_ACTIVE_CONTEXT_REGISTRATION = Object.freeze({
-  toolName: "pi_fold_context",
+  toolName: "fold",
   entryTypePrefix: "pi-fold-active-context",
   commandNames: Object.freeze({ status: "pi-fold-context", fold: "fold-context" }),
   toolLabel: "pi-fold Active Context",

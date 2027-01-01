@@ -43,6 +43,7 @@ import {
   MAX_FRONTIER_CUTS_PER_PASS,
   MAX_PENDING_MARKS,
   MAX_UNMARKED_CANDIDATES,
+  isContextTool,
 } from "./policy.ts";
 import type {
   ToolClip,
@@ -410,7 +411,7 @@ export function ephemeralPeekMarks(input: {
   for (const item of snapshot.mapped) {
     if (messageRole(item.message) !== "toolResult" || !item.ref) continue;
     const call = resultCall(snapshot, item.index, true);
-    if (!call || call.name !== snapshot.toolName) continue;
+    if (!call || !isContextTool(call.name, snapshot.toolName)) continue;
     const group = groups.get(call.assistantIndex) ?? [];
     group.push({ index: item.index, call });
     groups.set(call.assistantIndex, group);

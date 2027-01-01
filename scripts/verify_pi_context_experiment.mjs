@@ -6229,7 +6229,7 @@ try {
   assert(JSON.stringify(irrelevant.firstMessages).includes(irrelevant.expectedAnswer),
     "the irrelevant control does not make its answer directly visible");
 
-  const foldTool = suggestionPlan.tools.find((tool) => tool.name === "pi_fold_context");
+  const foldTool = suggestionPlan.tools.find((tool) => tool.name === "fold");
   assert(foldTool, "the suggestion plan does not expose the shipped fold tool");
   assert(foldTool.parameters.properties.action.enum.includes("peek"),
     "the suggestion plan's shipped fold tool cannot perform the requested peek");
@@ -6237,7 +6237,7 @@ try {
     content: [{
       type: "toolCall",
       id: "peek-call",
-      name: "pi_fold_context",
+      name: "fold",
       arguments: { action: "peek", id: relevant.foldId },
     }],
   };

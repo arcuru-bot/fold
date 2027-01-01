@@ -18,6 +18,7 @@ import {
   DEFAULT_ACTIVE_CONTEXT_BRAND_NOUN,
   DEFAULT_ACTIVE_CONTEXT_ENTRY_TYPE_PREFIX,
   DEFAULT_ACTIVE_CONTEXT_TOOL_NAME,
+  isContextTool,
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_THRESHOLDS,
   PEEK_READ_ONLY_CONTEXT_ACTIONS,
@@ -129,7 +130,9 @@ export const READ_ONLY_CONTEXT_ACTION_ARGUMENTS: Readonly<Record<string, readonl
   // ephemeral joins them for the same reason: it changes when the RESULT leaves
   // the projection, never what the call moves, and a call the reclaimer cannot
   // claim would linger as exactly the mass the parameter exists to shed.
-  peek: Object.freeze(["action", "id", "offset", "bytes", "ephemeral"]),
+  peek: Object.freeze(["action", "id", "offset", "chars", "bytes", "ephemeral"]),
+  search: Object.freeze(["action", "query"]),
+  range: Object.freeze(["action", "id", "through", "offset", "chars"]),
 });
 
 export function isAutoFoldableToolCall(
@@ -140,7 +143,7 @@ export function isAutoFoldableToolCall(
   readOnlyContextActions: ReadonlySet<string> = PEEK_READ_ONLY_CONTEXT_ACTIONS,
 ): boolean {
   if (blacklistAutoFoldTools.has(name)) return false;
-  if (name !== toolName) return true;
+  if (!isContextTool(name, toolName)) return true;
   if (!isPlainRecord(args)) return false;
   const action = ownValue(args, "action");
   if (typeof action !== "string" || !readOnlyContextActions.has(action)) return false;

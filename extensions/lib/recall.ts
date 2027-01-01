@@ -1,5 +1,5 @@
 import { denseOwnArrayValues, isPlainRecord, ownDataProperty as own, sha256Value, stableStringify } from "../json.ts";
-import { DEFAULT_ACTIVE_CONTEXT_TOOL_NAME } from "./policy.ts";
+import { isContextTool } from "./policy.ts";
 
 type Session = { getBranch(): readonly unknown[]; getSessionId(): string };
 type Source = { entryId: string; role: string; text: string };
@@ -23,7 +23,7 @@ function source(entry: unknown, tool: string): Source | null {
   const role = own(message, "role");
   if (role !== "user" && role !== "assistant" && role !== "toolResult") return null;
   const ordinary = (name: unknown) => typeof name === "string" && name.length > 0 &&
-    name !== "fold" && name !== DEFAULT_ACTIVE_CONTEXT_TOOL_NAME && name !== tool;
+    !isContextTool(name) && name !== tool;
   if (role === "toolResult" && !ordinary(own(message, "toolName"))) return null;
   const content = own(message, "content");
   const parts: string[] = [];
@@ -48,7 +48,7 @@ function reference(sessionId: string, item: Source) {
   return `${item.entryId}:${sha256Value([sessionId, item.entryId, item.role, item.text])}`;
 }
 
-function integer(value: unknown, min: number, max: number): number {
+function integer(value: unknown, min: number, max: number): void {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
     throw new RangeError("Invalid history bound");
   }
@@ -69,7 +69,7 @@ export function searchHistory(manager: Session, { query, limit = 5 }: { query: s
   // Unicode case conversion would change the length of the haystack.
   const patterns = Array.from(terms.values(), term => new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu"));
   const { sessionId, entries } = branch(manager);
-  const hits: { id: string; role: string; score: number; offset: number; excerpt: string }[] = [];
+  const hits: { id: string; order: number; role: string; score: number; offset: number; excerpt: string }[] = [];
   for (let i = entries.length - 1; i >= 0; i--) {
     const item = source(entries[i], tool);
     if (!item) continue;
@@ -85,12 +85,24 @@ export function searchHistory(manager: Session, { query, limit = 5 }: { query: s
     if (!score || (hits.length === limit && score <= hits[limit - 1].score)) continue;
     const offset = boundary(item.text, Math.max(0, first - 48));
     const excerpt = item.text.slice(offset, boundary(item.text, offset + 240));
-    hits.push({ id: reference(sessionId, item), role: item.role, score, offset, excerpt });
+    hits.push({ id: reference(sessionId, item), order: i, role: item.role, score, offset, excerpt });
     hits.sort((a, b) => b.score - a.score);
     if (hits.length > limit) hits.pop();
     if (hits.length === limit && hits[limit - 1].score === patterns.length) break;
   }
   return hits;
+}
+
+// Fold and clip views use the same continuation units as original messages.
+export function pageView(text: string, { id, offset = 0, chars = 4096 }: Read) {
+  integer(chars, 2, 16384);
+  integer(offset, 0, Math.max(0, text.length - 1));
+  if (boundary(text, offset) !== offset) throw new Error("Invalid history offset");
+  const stop = boundary(text, Math.min(text.length, offset + chars));
+  return {
+    id, offset, source: text.slice(offset, stop), truncated: stop < text.length,
+    next: stop < text.length ? { action: "peek", id, offset: stop, chars } : null,
+  };
 }
 
 export function readHistory(manager: Session, { id, through, offset = 0, chars = 4096 }: Read, tool = "fold") {

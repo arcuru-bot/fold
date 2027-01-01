@@ -474,7 +474,7 @@ export function readEscapesCheckout(repoDir, requestedPath) {
   };
 }
 
-export const EXPERIMENT_PIFOLD_EXTRA_TOOLS = Object.freeze(["pi_fold_context"]);
+export const EXPERIMENT_PIFOLD_EXTRA_TOOLS = Object.freeze(["fold"]);
 // The canon condition's tool, on whichever arm carries the condition.
 export const EXPERIMENT_CANON_EXTRA_TOOLS = Object.freeze(["pi_canon"]);
 

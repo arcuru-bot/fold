@@ -90,8 +90,8 @@ const DEPLOYMENT_IDENTITY_FIXTURE = Object.freeze({
     `[Acme active-context fold ${fold.id}]`,
     fold.brief,
     `Topology: kind=${fold.kind}; parent=root; children=0; previous=${topology.previous}; next=${topology.next}.`,
-    `Expand exactly: acme_context {"action":"expand","id":"${fold.id}"}`,
-    "List/page exactly: acme_context {\"action\":\"status\"}",
+    `Read: acme_context {"action":"peek","id":"${fold.id}"}`,
+    'Search originals: acme_context {"action":"search","query":"..."}',
   ].join("\n"),
   handoffCompactionBrand: "Acme context ",
   completedCompaction: "native compaction completed; Acme folding state rebuilt",
@@ -666,8 +666,10 @@ async function runtimeCommit(runtime, {
   };
 }
 
-async function toolStatus(runtime, toolName = "pi_fold_context", detail) {
-  return runtime.tools.get(toolName).execute(
+// Diagnostic pages and mutation fixtures exercise the internal controller,
+// never a second registration. Surface tests call runtime.tools.get("fold").
+async function toolStatus(runtime, detail) {
+  return runtime.registration.executeInternal(
     "status-call",
     { action: "status", ...(detail ? { detail } : {}) },
     new AbortController().signal,
@@ -682,12 +684,12 @@ async function toolStatus(runtime, toolName = "pi_fold_context", detail) {
  * objects page still advances through the ordinary limit-paging offsets; an
  * untruncated tree page carries everything from its offset and ends the walk.
  */
-async function pagedStatusRows(runtime, detail, toolName = "pi_fold_context") {
+async function pagedStatusRows(runtime, detail) {
   const rows = [];
   const pages = [];
   let offset = 0;
   for (let page = 0; page < 128; page += 1) {
-    const result = await runtime.tools.get(toolName).execute(
+    const result = await runtime.registration.executeInternal(
       `paged-${detail}-${page}`,
       { action: "status", detail, ...(offset ? { offset } : {}) },
       new AbortController().signal,
@@ -796,7 +798,7 @@ async function collectRegistrationSurface(registration, mcpToolName) {
     // registerPiFold now refuses by name.
     const runtimeOptions = {
       ...registration,
-      packageRegistration: Object.keys(registration).length === 0,
+      // This fixture reads internal compaction diagnostics, not model status.
       registerEvidence: true,
       sessionFile: join(scratch, "session.jsonl"),
     };
@@ -834,7 +836,7 @@ async function collectRegistrationSurface(registration, mcpToolName) {
 
     // The boundary the fold above already crossed IS the compaction decision now, so the
     // branding of that decision is read from it rather than from a second probe call.
-    const handoffStatus = await toolStatus(runtime, tool.name);
+    const handoffStatus = await toolStatus(runtime);
 
     const compactionEntry = {
       type: "compaction",
@@ -850,7 +852,7 @@ async function collectRegistrationSurface(registration, mcpToolName) {
       compactionEntry,
     }, runtime.ctx);
     await project(runtime);
-    const completedStatus = await toolStatus(runtime, tool.name);
+    const completedStatus = await toolStatus(runtime);
 
     const evidenceProjection = await runtime.handlers.get("tool_result")({
       toolName: mcpToolName,
@@ -904,7 +906,7 @@ async function gateRegistration() {
   // The default auto-fold blacklist is EMPTY: every completed tool batch is foldable
   // unmarked. A non-empty default would be an allow-list wearing the new name.
   assert.deepEqual([...context.AUTO_FOLD_BLACKLIST_DEFAULT], []);
-  assert.deepEqual([...defaults.tools.keys()], ["pi_fold_context"]);
+  assert.deepEqual([...defaults.tools.keys()], ["fold"]);
   assert.deepEqual([...defaults.commands.keys()].sort(), ["fold", "fold-editor", "fold-status"]);
   await startRuntime(defaults);
 
@@ -935,7 +937,7 @@ async function gateRegistration() {
     commandNames: { status: "same", fold: "same" },
   }).tools, /distinct kebab-case/i);
   return {
-    defaultTool: "pi_fold_context",
+    defaultTool: "fold",
     defaultAutoFoldBlacklist: [...context.AUTO_FOLD_BLACKLIST_DEFAULT],
     defaultCommands: [...defaults.commands.keys()].sort(),
     commands: [...custom.commands.keys()].sort(),
@@ -950,7 +952,7 @@ async function gateNeutralDefaultBranding() {
   // The fixture brand still has to appear nowhere in it, which is what keeps the seam
   // that renders the Acme surface honest instead of vacuous.
   const surface = await collectRegistrationSurface({}, "mcp__docs__fetch");
-  assert.equal(surface.toolName, "pi_fold_context");
+  assert.equal(surface.toolName, "fold");
   assert.equal(surface.toolLabel, "pi-fold Active Context");
   assert.deepEqual(surface.commands, ["fold", "fold-editor", "fold-status"]);
   assert.deepEqual(surface.initialStatus, {
@@ -1561,7 +1563,7 @@ async function gatePersistenceChain() {
     "Fold records did not precede the state that adopts them");
   const firstState = materialized(runtime);
   const foldId = firstState.folds[0].id;
-  await runtime.tools.get("pi_fold_context").execute(
+  await runtime.registration.executeInternal(
     "expand-for-delta",
     { action: "expand", id: foldId },
     new AbortController().signal,
@@ -1671,7 +1673,7 @@ async function gateExpandLeases() {
   const topLevel = materialized(runtime).folds.filter((fold) => fold.parentId === null);
   assert(topLevel.length >= 1, "The commit built no top-level fold to lease");
   const foldId = topLevel[0].id;
-  await runtime.tools.get("pi_fold_context").execute(
+  await runtime.registration.executeInternal(
     "lease-expand",
     { action: "expand", id: foldId },
     new AbortController().signal,
@@ -1733,7 +1735,7 @@ async function gateExpandLeases() {
     // of this gate's 41.7 seconds, and 0.8 after. The fence refusal carries exactly the
     // same information, so nothing about what the loop asks for has changed.
     try {
-      await boundedRuntime.tools.get("pi_fold_context").execute(
+      await boundedRuntime.registration.executeInternal(
         `expand-${id}`,
         { action: "expand", id },
         new AbortController().signal,
@@ -2098,7 +2100,7 @@ async function gateFoldCandidatesDetail() {
     !String(entry.customType ?? "").endsWith("-context-event"));
   const branchBefore = json.stableStringify(durableEntries(runtime.branch));
   const appendedBefore = durableEntries(runtime.appended).length;
-  const status = await toolStatus(runtime, "pi_fold_context", "fold_candidates");
+  const status = await toolStatus(runtime, "fold_candidates");
   assert.equal(json.stableStringify(status.details.candidates), json.stableStringify(expected));
   assert.equal(status.details.automatic.measurementFresh, false);
   assert.equal(status.details.candidates.wouldFireNow, null);
@@ -2142,7 +2144,7 @@ async function gateNoToolCallRewrite() {
   const revisionBefore = materialized(runtime).revision;
   const foldsBefore = materialized(runtime).folds.length;
   for (const toolName of ["read", "Agent", "grep"]) {
-    await runtime.tools.get("pi_fold_context").execute(
+    await runtime.tools.get("fold").execute(
       `tool-${toolName}`, { action: "status" }, new AbortController().signal, undefined, runtime.ctx,
     );
   }
@@ -2385,7 +2387,7 @@ async function gatePeekAndFoldIndex() {
   assert(projectionBefore.includes(consolidationId));
   assert.equal(projectionBefore.includes(childId), false);
 
-  const peek = await runtime.tools.get("pi_fold_context").execute(
+  const peek = await runtime.registration.executeInternal(
     "peek-nested",
     { action: "peek", id: childId },
     new AbortController().signal,
@@ -2468,7 +2470,7 @@ async function gatePeekAndFoldIndex() {
     `an explicit bytes=10M read returned ${widened.returnedBytes} bytes past the source cap`);
   assert.equal(widened.truncated, bounded.sourceBytes > context.ACTIVE_CONTEXT_POLICY.maxSourceChars);
 
-  const tree = (await toolStatus(runtime, "pi_fold_context", "tree")).details.tree;
+  const tree = (await toolStatus(runtime, "tree")).details.tree;
   assert.deepEqual(tree.map((row) => [row.id, row.depth, row.parentId, row.state, row.peekable]), [
     [consolidationId, 0, null, "folded", true],
     [chapterIds[0], 1, consolidationId, "folded", true],
@@ -2479,14 +2481,14 @@ async function gatePeekAndFoldIndex() {
     context.visibleCollapsedFolds(seeded, forest.snapshot).map((fold) => fold.id),
     [consolidationId],
   );
-  const plain = await toolStatus(runtime, "pi_fold_context");
+  const plain = await toolStatus(runtime);
   assert.equal(plain.details.tree, undefined);
   assert.equal(plain.details.totalFolds, 3);
-  const candidates = await toolStatus(runtime, "pi_fold_context", "fold_candidates");
+  const candidates = await toolStatus(runtime, "fold_candidates");
   assert.equal(candidates.details.tree, undefined);
   assert(candidates.details.candidates);
 
-  await assert.rejects(() => runtime.tools.get("pi_fold_context").execute(
+  await assert.rejects(() => runtime.registration.executeInternal(
     "peek-unknown",
     { action: "peek", id: "no-such-fold" },
     new AbortController().signal,
@@ -2769,8 +2771,8 @@ function epochSnapshot(built) {
   });
 }
 
-function toolCall(runtime, params, toolName = "pi_fold_context") {
-  return runtime.tools.get(toolName).execute(
+function toolCall(runtime, params) {
+  return runtime.registration.executeInternal(
     `epoch-${params.action}`, params, new AbortController().signal, undefined, runtime.ctx,
   );
 }
@@ -3650,10 +3652,10 @@ async function gateStatusIndexDiet() {
     await measureAndCommit(lean, tokens, 100_000);
   }
   const leanResult = await toolStatus(lean);
-  const pagedFoldsResult = await toolStatus(lean, "pi_fold_context", "folds");
+  const pagedFoldsResult = await toolStatus(lean, "folds");
   const leanStatus = leanResult.details;
   const pagedFolds = pagedFoldsResult.details;
-  const pagedObjects = (await toolStatus(lean, "pi_fold_context", "objects")).details;
+  const pagedObjects = (await toolStatus(lean, "objects")).details;
   assert(leanStatus.totalFolds >= 3, "The fixture built too small an index to measure");
 
   // The tree and the object list stop riding along; the counts stay, and the full
@@ -3688,9 +3690,7 @@ async function gateStatusIndexDiet() {
   assert.equal(typeof leanStatus.eligibleMarkedShare, "number");
   assert.equal(leanStatus.pendingMarks, leanStatus.eligibleMarks + leanStatus.retainedMarks);
 
-  // The full tree stays reachable, explicitly and paged, and never auto-injected.
-  const schema = [...lean.tools.values()][0].parameters.properties.detail.enum;
-  assert.deepEqual([...schema], ["fold_candidates", "tree", "folds", "objects"]);
+  assert.equal([...lean.tools.values()][0].parameters.properties.detail, undefined);
   assert(pagedFolds.folds.length >= 1);
   assert.equal(pagedFolds.index, undefined);
   assert.deepEqual(
@@ -3709,13 +3709,9 @@ async function gateStatusIndexDiet() {
   assert(pagedFolds.folds.every((row) => Number.isSafeInteger(row.sourceChars) && row.sourceChars > 0),
     "A paged fold row carries no sourceChars");
   assert(pagedObjects.objects.length >= 1);
-  assert(Array.isArray((await toolStatus(lean, "pi_fold_context", "tree")).details.tree));
+  assert(Array.isArray((await toolStatus(lean, "tree")).details.tree));
 
-  // The paged details are part of the surface, and an unknown one still names the set.
-  assert.deepEqual(
-    [...[...lean.tools.values()][0].parameters.properties.detail.enum],
-    ["fold_candidates", "tree", "folds", "objects"],
-  );
+  // Internal diagnostic pages remain available to the harness only.
   await assert.rejects(
     () => toolCall(lean, { action: "status", detail: "everything" }),
     /status detail must be one of 'fold_candidates', 'tree', 'folds', 'objects'/,
@@ -5286,9 +5282,8 @@ async function gateContextReceipts() {
     "The receipt block is over its hard cap");
   assert.match(text, /Recent automatic context actions/);
   assert.match(text, /tokens freed/);
-  // Informatory, never exhortative: it names the correction verbs and asks nothing.
-  assert.match(text, /"action":"expand"/);
-  assert.match(text, /"action":"reboundary"/);
+  assert.match(text, /"action":"peek"/);
+  assert(!/"action":"(expand|reboundary)"/.test(text));
   assert.equal(/rebrief/.test(text), false, "The receipt still advertises the deleted action");
   assert.equal(/\?/.test(text), false, "A receipt asks the agent a question");
   assert.equal(/please|you should|make sure to|remember to/i.test(text), false,
@@ -6305,25 +6300,9 @@ async function gateLeverCollapse() {
   assert.equal(status.instrumentation.enabled, true, "Projection instrumentation is not unconditional");
   assert.equal((await toolStatus(plain)).details.index, "diet", "The status index diet is not unconditional");
   const properties = [...plain.tools.values()][0].parameters.properties;
-  // Peek is APPEND-ONLY, so the arguments that steered its RECLAMATION are gone
-  // from the surface entirely rather than collapsed to a default. ephemeral
-  // RETURNED 2026-08-20 (Build 4b, gate 139) as a DIFFERENT lever: the
-  // iteration-2 parameter steered reclamation timing and stays dead with
-  // retain; the returned one is a projection-visibility contract (one read,
-  // the reply the surviving trace) that never touches the reclaimer, and its
-  // own gate owns it. The lever collapse still holds: no knob steers
-  // reclamation.
-  assert.equal(properties.retain, undefined, "retain survived the peek reclamation cut");
-  assert.equal(properties.ephemeral?.type, "boolean",
-    "the ephemeral visibility contract left the peek surface");
-  // `marks` is gone with the `fold` verb it batched. The lever collapse's claim is that no
-  // KNOB steers reclamation, and a deleted argument is one fewer lever, so it is asserted
-  // absent by name rather than quietly dropped from the list.
-  assert.equal(properties.marks, undefined, "The batched-mark array survived the fold verb");
-  assert.equal(properties.brief?.type, "string", "The brief argument left the surface");
+  assert.deepEqual(Object.keys(properties).sort(), ["action", "chars", "id", "offset", "query", "through"]);
   const actions = [...properties.action.enum];
-  assert(actions.includes("reboundary"),
-    "The correction verbs are not on the immediate surface");
+  assert.deepEqual(actions, ["search", "peek", "range", "status"]);
   const folds = materialized(plain).folds.filter((fold) => fold.kind === "tool-result");
   assert(folds.length >= 1, "The collapse fixture folded nothing");
   assert(/path=/.test(folds[0].brief), "Stage-identified briefs are not unconditional");
@@ -6354,7 +6333,7 @@ async function gateLeverCollapse() {
       new RegExp(`${option} is no longer an option`),
       `${option} was accepted after its deletion`);
   }
-  assert.deepEqual(Object.keys(makeRuntime(built, {}).registration), ["projectionCandidates"]);
+  assert.deepEqual(Object.keys(makeRuntime(built, { packageRegistration: true }).registration), ["projectionCandidates"]);
   assert.equal(context.DEFAULT_GUIDED_CURATION, undefined);
   assert.equal(context.FOLD_SCHEDULING_MODES, undefined);
   assert.equal(context.DEFAULT_FOLD_SCHEDULING, undefined);
@@ -6599,10 +6578,8 @@ async function gateCurationCopyAndReceipts() {
   // therefore cached from the first request onward. That is the only place a standing
   // fact can be stated for free; the notice that used to carry it was rebuilt per pass.
   const description = [...runtime.tools.values()][0].description;
-  assert.match(description, /Folding is automatic, lossless and recoverable/);
-  assert.match(description, /no fold is ever announced in advance/);
-
-  // Receipts carry concrete impact and keep their correction verbs.
+  assert.match(description, /Folding is automatic/);
+  // Receipts link to reads rather than edits.
   const receipt = context.contextReceipt({
     kind: "epoch-commit",
     ordinal: 42,
@@ -6618,10 +6595,9 @@ async function gateCurationCopyAndReceipts() {
   const line = context.receiptLine(receipt);
   assert.match(line, /Occupancy 76000→45000 tokens/);
   assert.match(line, /1 span\(s\) folded, 3 tool result\(s\) folded/);
-  const block = context.receiptBlockText({ receipts: [receipt], toolName: "pi_fold_context" });
-  assert.match(block, /"action":"reboundary"/);
-  assert.match(block, /"action":"reboundary"/);
-  assert.match(block, /"action":"expand"/);
+  const block = context.receiptBlockText({ receipts: [receipt], toolName: "fold" });
+  assert.match(block, /"action":"peek"/);
+  assert(!/"action":"(expand|reboundary)"/.test(block));
 
   // The rollback receipt says where it landed and what overfilled.
   const rollback = context.receiptLine(context.contextReceipt({
@@ -6643,7 +6619,7 @@ async function gateCurationCopyAndReceipts() {
   return {
     standingFactsInStablePrefix: true,
     receiptImpact: line.includes("→"),
-    correctionVerbsKept: true,
+    readOnlyReceipt: true,
   };
 }
 
@@ -7007,7 +6983,7 @@ async function gateStatusPagesAreBounded() {
   const measured = {};
   let receiptTrimSeen = 0;
   for (const detail of [undefined, "fold_candidates", "tree", "folds", "objects"]) {
-    const result = await toolStatus(runtime, "pi_fold_context", detail);
+    const result = await toolStatus(runtime, detail);
     const delivered = Buffer.byteLength(result.content[0].text, "utf8");
     assert(delivered <= context.CONTEXT_STATUS_RESPONSE_BYTES,
       `status detail=${detail ?? "default"} delivered ${delivered} bytes over the cap`);
@@ -7055,7 +7031,7 @@ async function gateStatusPagesAreBounded() {
   const small = makeRuntime(makeFixture({ turns: 2, resultChars: 400, contextWindow: 100_000 }));
   await startRuntime(small);
   for (const detail of [undefined, "fold_candidates", "tree", "folds", "objects"]) {
-    const result = await toolStatus(small, "pi_fold_context", detail);
+    const result = await toolStatus(small, detail);
     assert(Buffer.byteLength(result.content[0].text, "utf8") <= context.CONTEXT_STATUS_RESPONSE_BYTES);
     assert.equal(result.details.continuation, undefined,
       `An untruncated status page (detail=${detail ?? "default"}) carried a continuation marker`);
@@ -7087,7 +7063,12 @@ async function gateStatusResultsAreLadderFood() {
       peek: [...context.READ_ONLY_CONTEXT_ACTION_ARGUMENTS.peek],
     },
     { status: ["action", "detail", "offset", "limit"],
-      peek: ["action", "id", "offset", "bytes", "ephemeral"] },
+      peek: ["action", "id", "offset", "chars", "bytes", "ephemeral"] },
+  );
+  assert.equal(context.isAutoFoldableToolCall("fold", { action: "search", query: "x" }), true);
+  assert.equal(context.isAutoFoldableToolCall("fold", { action: "range", id: "x", through: "y", chars: 20 }), true);
+  assert.equal(context.isAutoFoldableToolCall("pi_fold_context", { action: "pin", ids: ["x"] }), false,
+    "Historical edits must not be mistaken for generic read-only calls"
   );
   const pagedShape = { action: "status", detail: "folds", offset: 40, limit: 40 };
   assert.equal(context.isAutoFoldableToolCall("pi_fold_context", pagedShape), true,
@@ -7672,11 +7653,7 @@ async function gateProtectIsDurablePin() {
     .filter((entry) => entry.customType === "pi-fold-context-event")
     .map((entry) => entry.data);
   const description = [...runtime.tools.values()][0].description;
-  // The surface has to name BOTH halves, because a pin an agent cannot find the release
-  // for is a leak: pinned mass counts against the cap gate 92 pins, and the agent is the
-  // only thing that can give it back.
-  assert(/\bPin with ids holds\b/.test(description), "The pin is not advertised in the tool surface");
-  assert(/\bunpin releases\b/.test(description), "The surface names the pin without naming its release");
+  assert(!/\b(?:pin|unpin)\b/i.test(description));
 
   // ONE crossing. Each one runs consolidation to a fixpoint, so three of them take a
   // thirty-turn session down to a single root and there is no second fold to leave
@@ -7739,7 +7716,7 @@ async function gateProtectIsDurablePin() {
   assert(!state.expanded.includes(foldId), "After unpin the refold rung must reclaim the span");
   assert(!state.expanded.includes(unpinnedFoldId), "The unpinned expanded fold should have been refolded under pressure");
   return {
-    advertised: true,
+    advertised: false,
     pinnedRefs: pinned[0].protected_refs_after,
     heldThroughMeasurements: 10,
     appliedCommitsWhilePinned: applied.length,
@@ -7749,33 +7726,11 @@ async function gateProtectIsDurablePin() {
 }
 
 async function gateRecoveryNormAdvertised() {
-  // The recovery norm. In the sol-20260809 rep-3 full run the model answered recall
-  // questions about folded stages from memory and fabricated plausible values, while
-  // every placeholder stated the exact expand call: the syntax was discoverable, the
-  // norm was not. The norm rides the stable tool surface on BOTH description branches,
-  // and disappears only when expand itself is not an allowed action.
-  const surface = await jiti.import(join(projectRoot, "extensions", "lib", "tool-surface.ts"));
-  const policy = await jiti.import(join(projectRoot, "extensions", "lib", "policy.ts"));
-  const describe = (allowedActions, fullSurface) => surface.buildActiveContextTool({
-    name: "pi_fold_context",
-    label: "Active context",
-    allowedActions,
-    fullSurface,
-    maxBriefChars: 1200,
-    statusDetails: [],
-    minPeekSliceBytes: 1,
-    defaultPeekBytes: 4096,
-    handler: async () => null,
-  }).description;
-  const norm = "A fold brief is an index entry, not the source";
-  const full = describe([...policy.ACTIVE_CONTEXT_TOOL_ACTIONS], true);
-  assert(full.includes(norm), "The recovery norm is missing from the full surface");
-  assert(full.includes("peek or expand that fold"), "The norm must name the recovery verbs");
-  const configured = describe(["status", "expand"], false);
-  assert(configured.includes(norm), "The recovery norm is missing from the configured surface");
-  const noExpand = describe(["status", "fold"], false);
-  assert(!noExpand.includes(norm), "A surface without expand must not preach a verb it lacks");
-  return { advertisedOnFull: true, advertisedOnConfigured: true, silentWithoutExpand: true };
+  const tool = makeRuntime(makeFixture({ turns: 2 })).tools.get("fold");
+  assert.match(tool.description, /briefs are indexes, not evidence/i);
+  assert.match(tool.description, /peek/);
+  assert(!/expand|reboundary|refold/.test(tool.description));
+  return { readOnly: true };
 }
 
 async function gatePinnedShareCap() {
@@ -8723,7 +8678,7 @@ async function gatePublicOptionSurface() {
     },
   });
   assert.deepEqual(Object.keys(surface.registration), ["projectionCandidates"]);
-  assert.deepEqual([...surface.tools.keys()], ["pi_fold_context"]);
+  assert.deepEqual([...surface.tools.keys()], ["fold"]);
   // The renames, each refused by its OLD name and each naming its replacement, because a
   // caller holding the old name needs the new one, not a shape error. Both spellings of
   // the auto-fold list are ALLOW-lists, so their refusals must also say the sense flipped:
@@ -10187,7 +10142,7 @@ async function gateOwnedSpanRefusal() {
   assert.throws(
     () => context.manualFoldCandidate(snapshot, committed.state, [resultRef.entryId]),
     (error) => error.message.includes(owner.id) && error.message.includes(resultRef.entryId) &&
-      /peek/.test(error.message) && /expand/.test(error.message) &&
+      /peek/.test(error.message) && /fold-editor/.test(error.message) &&
       !/multiple direct fold owners/.test(error.message),
     "A span already inside a fold was not refused by the owner's name with a next move",
   );
@@ -10204,7 +10159,7 @@ async function gateOwnedSpanRefusal() {
     /multiple direct fold owners/,
     "A forest with two owners for one ref was answered politely instead of loudly");
 
-  // END TO END, through the tool the agent actually calls. The state does not move and
+  // Through the internal controller. The state does not move and
   // the attempt is recorded not-ok with the refusal text, which is what a rejected
   // context call looks like everywhere in this runtime.
   const runtime = makeRuntime(built);
@@ -10224,7 +10179,7 @@ async function gateOwnedSpanRefusal() {
   await assert.rejects(
     toolCall(runtime, { action: "brief", id: live.id, brief: "A rewritten brief." }),
     (error) => error.message.includes(live.id) && /standing fold/.test(error.message) &&
-      /peek/.test(error.message) && /reboundary/.test(error.message) &&
+      /peek/.test(error.message) && /fold-editor/.test(error.message) &&
       !/multiple direct fold owners/.test(error.message),
     "The tool call did not refuse a standing fold by name",
   );
@@ -10237,7 +10192,7 @@ async function gateOwnedSpanRefusal() {
     ownerKind: owner.kind,
     preFixInvariantStillThrows: true,
     refusalNamesOwner: true,
-    refusalNamesPeekAndRecut: true,
+    refusalNamesPeekAndEditor: true,
     corruptForestStillLoud: true,
     toolAttemptOk: false,
     stateUnchanged: true,
@@ -10440,7 +10395,7 @@ async function gateParentBriefCoversEveryChild() {
   assert(opened.every((entry) => Array.isArray(entry.contents) && entry.contents.length),
     "A child arrived closed, so the generator would be briefing a brief");
   const nested = JSON.stringify(opened.map((entry) => entry.contents));
-  assert(nested.includes("Expand exactly"),
+  assert(nested.includes("Read:"),
     "The grandchildren were opened too: depth one is the bound the read is built on");
   const placeholdersOnly = context.encodedFoldSource(
     deepSnapshot, deepState, grandparent.parts, "consolidation");
@@ -10587,9 +10542,7 @@ async function gateNoFoldWithoutABrief() {
   const runtime = makeRuntime(built);
   await startRuntime(runtime);
   const tool = [...runtime.tools.values()][0];
-  const briefArgument = tool.parameters.properties.brief;
-  assert(typeof briefArgument.description === "string" && /pending fold/i.test(briefArgument.description),
-    "The brief argument does not say what it attaches to");
+  assert.equal(tool.parameters.properties.brief, undefined);
 
   // NO BRIEF: every fold the frontier cuts arrives with a deterministic one already, which
   // is the same law read from the other end. It was "a mark the agent left briefless gets
@@ -12327,18 +12280,14 @@ async function gateEphemeralPeek() {
   const state = materialized(runtime);
   assert(state.folds.length >= 1);
   const foldId = state.folds[0].id;
-  const tool = runtime.tools.get("pi_fold_context");
-
-  // The parameter is on the schema, validated, and stays reclaimable: a peek
-  // the ladder cannot claim would linger as exactly the mass this exists to shed.
-  assert(tool.parameters.properties.ephemeral,
-    "the tool schema does not offer the ephemeral parameter");
+  const tool = runtime.tools.get("fold");
+  assert.equal(tool.parameters.properties.ephemeral, undefined);
   assert([...context.READ_ONLY_CONTEXT_ACTION_ARGUMENTS.peek].includes("ephemeral"),
     "an ephemeral peek stopped being auto-foldable");
   await assert.rejects(
     tool.execute("peek-junk", { action: "peek", id: foldId, ephemeral: "yes" },
       new AbortController().signal, undefined, runtime.ctx),
-    /peek ephemeral must be a boolean/);
+    /Unexpected peek argument/);
 
   // EPHEMERAL IS THE DEFAULT (Shane, 2026-08-22), and it is decided by one predicate
   // rather than by three call sites reading the raw parameter. Only an explicit false
@@ -12356,12 +12305,9 @@ async function gateEphemeralPeek() {
   // agent never has to infer it from the absence of a field.
   const bare = await tool.execute("peek-bare", { action: "peek", id: foldId },
     new AbortController().signal, undefined, runtime.ctx);
-  assert(String(bare.details.ephemeral ?? "").includes("until your next message"),
-    "a bare peek did not take the ephemeral default");
-  assert(/ephemeral false/.test(String(bare.details.ephemeral ?? "")),
-    "the ephemeral payload does not name the escape to a durable read");
+  assert.equal(bare.details.ephemeral, true);
   runtime.appendMessage({
-    role: "toolResult", toolCallId: "peek-bare", toolName: "pi_fold_context",
+    role: "toolResult", toolCallId: "peek-bare", toolName: "fold",
     content: [{ type: "text", text: "BARE-SENTINEL-51kd" }], isError: false,
   });
   runtime.appendMessage({ role: "assistant", content: [{ type: "text", text: "read it." }] });
@@ -12370,7 +12316,7 @@ async function gateEphemeralPeek() {
 
   // The escape works and is the ONLY thing that holds a result: explicit false outlives
   // the reply, which is the stage-64 shape (bytes wanted standing across several turns).
-  const durable = await tool.execute("peek-durable",
+  const durable = await runtime.registration.executeInternal("peek-durable",
     { action: "peek", id: foldId, ephemeral: false },
     new AbortController().signal, undefined, runtime.ctx);
   assert.equal(durable.details.ephemeral, undefined,
@@ -12386,19 +12332,13 @@ async function gateEphemeralPeek() {
   assert(afterDurable.includes("DURABLE-SENTINEL-2c9a"),
     "an explicitly durable peek was withdrawn anyway");
 
-  // The schema states the default the runtime actually applies, since the description is
-  // the only place the agent reads it from.
-  assert(/[Dd]efault TRUE/.test(tool.parameters.properties.ephemeral.description),
-    "the schema still advertises the old default");
-
   // Ephemeral: visible until answered, then the placeholder takes its index.
   const peeked = await tool.execute("peek-ephemeral",
-    { action: "peek", id: foldId, ephemeral: true },
+    { action: "peek", id: foldId },
     new AbortController().signal, undefined, runtime.ctx);
-  assert(String(peeked.details.ephemeral ?? "").includes("until your next message"),
-    "the payload does not state the one-read contract");
+  assert.equal(peeked.details.ephemeral, true);
   runtime.appendMessage({
-    role: "toolResult", toolCallId: "peek-ephemeral", toolName: "pi_fold_context",
+    role: "toolResult", toolCallId: "peek-ephemeral", toolName: "fold",
     content: [{ type: "text", text: "EPHEMERAL-SENTINEL-77aq" }], isError: false,
   });
   const beforeAnswerMessages = (await project(runtime)).messages;
@@ -12475,10 +12415,10 @@ async function gateEphemeralPeek() {
 
   // A projection-shaped result with the same call id is never touched: after a
   // fold claims the batch, its deterministic tool brief carries the toolCallId.
-  await tool.execute("peek-guard", { action: "peek", id: foldId, ephemeral: true },
+  await tool.execute("peek-guard", { action: "peek", id: foldId },
     new AbortController().signal, undefined, runtime.ctx);
   runtime.appendMessage({
-    role: "toolResult", toolCallId: "peek-guard", toolName: "pi_fold_context",
+    role: "toolResult", toolCallId: "peek-guard", toolName: "fold",
     content: [{ type: "text", text: "GUARD-BRIEF-3k1x" }], isError: false,
     details: { projection: "deterministic-read-only-tool-brief" },
   });
@@ -13248,12 +13188,8 @@ async function gateFoldNoticeStatesTheApproach() {
     assert(!text.includes(solicitation),
       `The notice still solicits a brief: ${solicitation}`);
   }
-  // The verbs stay, as a reference list carrying no argument for using any of them, and
-  // pin and unpin are on it, which the solicitation never named at all.
-  for (const verb of ['"action":"status"', '"action":"brief"', '"action":"reboundary"',
-    '"action":"unmark"', '"action":"pin"', '"action":"unpin"']) {
-    assert(text.includes(verb), `The notice does not offer ${verb}`);
-  }
+  assert(text.includes('"action":"search"'));
+  assert(!/"action":"(brief|reboundary|unmark|pin|unpin)"/.test(text));
   // THE THREE CORRECTIONS OF FACT the old copy could not carry.
   assert(/still in front of you/.test(text),
     "The notice does not say the material it names is still raw");
@@ -13391,13 +13327,13 @@ async function gateFoldNoticeStatesTheApproach() {
     headroomTokens: 6_000,
     commitAtShare: 0.80,
     measured: true,
-    toolName: "pi_fold_context",
+    toolName: "fold",
   });
   let seatedWhole = 1;
-  while (seatedWhole < 64 && !/lists the other/.test(wideList(seatedWhole))) seatedWhole += 1;
+  while (seatedWhole < 64 && !/more staged spans omitted/.test(wideList(seatedWhole))) seatedWhole += 1;
   assert(seatedWhole < 64, "The notice never states an omission, at any fold count");
   const whole = wideList(seatedWhole - 1);
-  assert(!/lists the other/.test(whole),
+  assert(!/more staged spans omitted/.test(whole),
     "The notice claimed an omission on a list it seated whole");
   assert(Buffer.byteLength(whole, "utf8") <= context.FOLD_NOTICE_BYTES,
     `A whole list ran to ${Buffer.byteLength(whole, "utf8")} bytes, past the notice bound`);
@@ -13405,10 +13341,10 @@ async function gateFoldNoticeStatesTheApproach() {
   assert(Buffer.byteLength(cutList, "utf8") <= context.FOLD_NOTICE_BYTES,
     `The bounded notice ran to ${Buffer.byteLength(cutList, "utf8")} bytes, past its own bound`);
   const seatedIds = (cutList.match(/fold_[0-9a-f]{16,}/g) ?? []).length;
-  assert(new RegExp(`lists the other ${seatedWhole - seatedIds}\\.`).test(cutList),
+  assert(new RegExp(`${seatedWhole - seatedIds} more staged spans omitted\\.`).test(cutList),
     `The notice seated ${seatedIds} of ${seatedWhole} folds and miscounted the rest: ${cutList}`);
   // THE STATUS SURVIVES A WIDE BATCH. The list is what gives; the facts are what stay.
-  for (const line of ["A commit fires at", "headroom", '"action":"pin"', "frees nothing toward the commit"]) {
+  for (const line of ["A commit fires at", "headroom", '"action":"search"', "frees nothing toward the commit"]) {
     assert(cutList.includes(line),
       `A wide batch cost the notice its status: ${line} is gone`);
   }
@@ -15649,7 +15585,7 @@ async function gateClipCommitRendersAndRecovers() {
   const head = context.toolClipHead(full, context.ACTIVE_CONTEXT_POLICY.toolClipHeadChars);
   assert.equal(view.content[0].text,
     `${head}\n... [${full.length - head.length} more chars clipped; ` +
-    `{"action":"peek","id":"${clip.entryId}"} returns the full result]`);
+    `fold {"action":"peek","id":"${clip.entryId}"} reads the result]`);
   assert.equal(view.toolName, raw.toolName);
   assert.equal(view.timestamp, raw.timestamp);
   const turn = full.match(/^Result (\d+):/)[1];
@@ -15660,14 +15596,19 @@ async function gateClipCommitRendersAndRecovers() {
   assert(hit.id.startsWith(`${clip.entryId}:`));
   assert(hit.excerpt.includes(`deep-fact-${turn}-end`));
 
-  // THE RECOVERY: peek by the entry id the marker names returns the full result
-  // byte-identical; the call id answers too, honouring the byte bound.
-  const peek = await toolCall(on.runtime,
-    { action: "peek", id: clip.entryId, bytes: context.ACTIVE_CONTEXT_POLICY.maxSourceChars });
-  assert.equal(peek.details.source, full, "The peek did not return the full result byte-identical");
-  assert.equal(peek.details.truncated, false);
-  assert.equal(peek.details.sourceChars, full.length);
-  const byCall = await toolCall(on.runtime, { action: "peek", id: clip.callId, bytes: 2_000 });
+  const read = params => on.runtime.tools.get("fold").execute("clip-read", params, undefined, undefined, on.runtime.ctx);
+  const peek = await read({ action: "peek", id: clip.entryId });
+  let recovered = peek.details.source;
+  let next = peek.details.next;
+  while (next && recovered.length < full.length) {
+    const page = await read(next);
+    assert(page.details.source.length > 0);
+    recovered += page.details.source;
+    next = page.details.next;
+  }
+  assert.equal(next, null);
+  assert.equal(recovered, full);
+  const byCall = await read({ action: "peek", id: clip.callId, chars: 2_000 });
   assert.equal(byCall.details.source, full.slice(0, 2_000));
   assert.equal(byCall.details.truncated, true);
 
@@ -17932,36 +17873,43 @@ async function gateFreedMassIsPricedByTheImageLaw() {
  * carry the record's brief in the state it persists. Falsified on the pre-fix runtime,
  * where the second commit suspends by name.
  */
-/**
- * GATE 168 (2026-09-05). The status page carries an `actions` index the model is meant
- * to copy from, and it named a "fold" action with a 1,000-character brief long after the
- * schema had replaced fold with reboundary and the brief cap had moved to the policy's
- * 2,000. The model followed the page and was refused by the schema in a live session.
- * Every action the page advertises, on the index and on an eligible chapter's own
- * action, must be one the schema's enum accepts, and the brief cap the page states
- * must be the policy's number.
- */
-async function gateStatusPageAdvertisesSchemaActions() {
-  const built = makeFixture({ turns: 12, resultChars: 9_000 });
-  const runtime = makeRuntime(built);
+async function gateReadOnlyFold() {
+  const runtime = makeRuntime(makeFixture({ turns: 12, resultChars: 9_000 }), { packageRegistration: true });
   await startRuntime(runtime);
-  await measure(runtime, 120_000, 1_000_000);
-  await project(runtime);
-  const tool = runtime.tools.get("pi_fold_context");
-  const allowed = new Set(tool.parameters.properties.action.enum);
-  const page = JSON.parse((await toolStatus(runtime)).content[0].text);
-  const advertised = Object.entries(page.actions);
-  assert(advertised.length >= 3, "the status page advertises no action index");
-  for (const [name, spec] of advertised) {
-    assert(allowed.has(spec.action), `the status page advertises "${name}" as action "${spec.action}", which the schema refuses; allowed: ${[...allowed].join(", ")}`);
+  await measureAndCommit(runtime, 85_000, 100_000);
+  const tool = runtime.tools.get("fold");
+  assert.deepEqual([...runtime.tools.keys()], ["fold"]);
+  assert.deepEqual(tool.parameters.properties.action.enum, ["search", "peek", "range", "status"]);
+  const read = async params => (await tool.execute("read", params, undefined, undefined, runtime.ctx)).details;
+  const before = materialized(runtime);
+  const status = await read({ action: "status" });
+  assert(status.folds > 0 && status.folds === before.folds.length);
+  assert(JSON.stringify(status).length < 512);
+  const id = before.folds[0].id;
+  for (const action of ["pin", "unpin", "expand", "refold", "reboundary", "brief", "unmark", "fold", "constructor"]) {
+    await assert.rejects(read({ action, id, ids: [id] }), /Read-only/);
   }
-  assert(!("fold" in page.actions), "the deleted fold action is still advertised");
-  const cap = String(context.ACTIVE_CONTEXT_POLICY.maxBriefChars);
-  assert(page.actions.brief.brief.includes(cap), `the advertised brief cap is not the policy's ${cap}: ${page.actions.brief.brief}`);
-  if (page.eligibleChapter) {
-    assert(allowed.has(page.eligibleChapter.action.action), `the eligible chapter advertises "${page.eligibleChapter.action.action}"`);
-  }
-  return { advertised: advertised.map(([, spec]) => spec.action), allowed: allowed.size };
+  await assert.rejects(read({ action: "peek", id, ephemeral: false }), /Unexpected/);
+  await assert.rejects(read({ action: "status", detail: "tree" }), /Unexpected/);
+  assert.deepEqual(materialized(runtime), before);
+  const { sessionManager } = runtime.ctx;
+  runtime.appendMessage({ role: "user", content: "branch-token earlier" });
+  const shared = sessionManager.getBranch().slice();
+  runtime.appendMessage({ role: "user", content: "branch-token later" });
+  const { hits: [later, earlier] } = await read({ action: "search", query: "branch-token" });
+  const range = { action: "range", id: earlier.id, through: later.id, chars: 8 };
+  const first = await read(range);
+  assert.equal(first.items[0].text, "branch-t");
+  assert.equal((await read(first.next)).items[0].text, "oken ear");
+  await assert.rejects(read({ ...range, through: earlier.id, id: later.id }), /Reversed/);
+  sessionManager.getBranch = () => shared;
+  assert.equal((await read({ action: "search", query: "branch-token" })).hits.length, 1);
+  await assert.rejects(read({ action: "peek", id: later.id }), /stale/);
+  await assert.rejects(read(first.next), /stale/);
+  sessionManager.getBranch = () => [];
+  assert(sessionManager.getEntries().length > 0);
+  await assert.rejects(read({ action: "peek", id }), /Off-branch/);
+  return { deniedEdits: true, branchChecked: true };
 }
 
 async function gateRecutSpanAdoptsItsDurableRecord() {
@@ -18045,7 +17993,7 @@ async function gateUnreadableLineageWritesNothing() {
   // pair: two durable changes to one fold, with none of expand's parent-before-child order.
   const pinned = materialized(first).folds[0].id;
   for (const action of ["pin", "unpin"]) {
-    await first.tools.get("pi_fold_context").execute(
+    await first.registration.executeInternal(
       `${action}-${pinned}`,
       { action, ids: [pinned] },
       new AbortController().signal,
@@ -18469,7 +18417,7 @@ async function gateBoundedDeltaRun() {
   const target = materialized(runtime).folds[0].id;
   for (let index = 0; index < cadence + 4; index += 1) {
     const action = index % 2 === 0 ? "pin" : "unpin";
-    await runtime.tools.get("pi_fold_context").execute(
+    await runtime.registration.executeInternal(
       `${action}-${index}`,
       { action, ids: [target] },
       new AbortController().signal,
@@ -18568,7 +18516,7 @@ async function gateFoldProvenOncePerReplay() {
   // A fold standing across more than one revision is the case the mark is for.
   const target = materialized(runtime).folds[0].id;
   for (const action of ["pin", "unpin"]) {
-    await runtime.tools.get("pi_fold_context").execute(
+    await runtime.registration.executeInternal(
       `${action}-${target}`,
       { action, ids: [target] },
       new AbortController().signal,
@@ -19207,6 +19155,12 @@ async function gateHostPeersAndSdkSession() {
       manager.appendMessage(message.role === "assistant"
         ? assistant(message.content, message.stopReason) : message);
     }
+    manager.appendMessage(assistant([{ type: "toolCall", name: "pi_fold_context", id: "old-read",
+      arguments: { action: "peek", id: "old" } }], "toolUse"));
+    manager.appendMessage({ role: "toolResult", toolName: "pi_fold_context", toolCallId: "old-read",
+      content: [{ type: "text", text: "legacy-ephemeral-sentinel" }], details: { ephemeral: "one read" },
+      isError: false, timestamp: Date.now() });
+    manager.appendMessage(assistant([{ type: "text", text: "Legacy answer." }]));
     const settings = sdk.SettingsManager.inMemory({
       compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: { mode: "off" },
     });
@@ -19238,8 +19192,13 @@ async function gateHostPeersAndSdkSession() {
     await session.bindExtensions({});
     const errors = [];
     session.extensionRunner.onError((error) => errors.push(error));
-    assert(session.getActiveToolNames().includes("pi_fold_context"));
+    assert(session.getActiveToolNames().includes("fold"));
+    assert(!session.getActiveToolNames().includes("pi_fold_context"));
     await session.prompt("Establish the offline SDK context.");
+    const declarations = frames[0].messages.flatMap(message => message.toolsAdded ?? []);
+    const schema = declarations.find(tool => tool.name === "fold").parameters;
+    assert.deepEqual(schema.properties.action.enum, ["search", "peek", "range", "status"]);
+    assert(!JSON.stringify(frames[0].messages).includes("legacy-ephemeral-sentinel"));
     await session.prompt("/fold");
     const state = context.materializeActiveContextState(manager.getBranch(), manager.getSessionId());
     assert(state && state.folds.length > 0, "the real SDK command folded nothing");
@@ -19251,8 +19210,8 @@ async function gateHostPeersAndSdkSession() {
     });
     assert(exact.source.includes("r".repeat(1_000)), "the stored fold lost the fixture's raw result");
     replies.push(assistant([{
-      type: "toolCall", id: "sdk-exact-peek", name: "pi_fold_context",
-      arguments: { action: "peek", id: target.id, bytes: 200_000 },
+      type: "toolCall", id: "sdk-exact-peek", name: "fold",
+      arguments: { action: "peek", id: target.id, chars: 16384 },
     }], "toolUse"));
     await session.prompt("Recover the exact folded source.");
     const peek = manager.getBranch().find((entry) => entry.type === "message" &&
@@ -19264,9 +19223,33 @@ async function gateHostPeersAndSdkSession() {
     assert.equal(peek.message.details.truncated, false);
     assert(frames.some((frame) => JSON.stringify(frame).includes("[pi-fold active-context fold ")),
       "no folded projection reached the SDK provider boundary");
+    const invoke = async (id, args, prompt) => {
+      replies.push(assistant([{ type: "toolCall", id, name: "fold", arguments: args }], "toolUse"));
+      await session.prompt(prompt);
+      const result = manager.getBranch().find(entry => entry.message?.toolCallId === id)?.message;
+      assert(result && !result.isError, JSON.stringify(result));
+      assert.equal(result.details.ephemeral, true);
+      const visible = frames.at(-1).messages.find(message => message.toolCallId === id);
+      assert.equal(visible.content[0].text, result.content[0].text);
+      return JSON.parse(result.content[0].text);
+    };
+    await session.prompt("recall-fixture alpha");
+    const search = await invoke("sdk-search", { action: "search", query: "recall-fixture" }, "recall-fixture beta");
+    const [later, earlier] = search.hits;
+    assert(earlier.order < later.order);
+    const point = await invoke("sdk-hit", { action: "peek", id: earlier.id }, "Read the first.");
+    assert.equal(point.items[0].text, "recall-fixture alpha");
+    const span = await invoke("sdk-range", { action: "range", id: earlier.id, through: later.id }, "Read both.");
+    assert.equal(span.items.at(-1).text, "recall-fixture beta");
+    assert.equal(span.next, null);
     const beforeReload = context.materializeActiveContextState(manager.getBranch(), manager.getSessionId());
     await session.reload();
     await session.prompt("Check the restored SDK session.");
+    for (const id of ["sdk-exact-peek", "sdk-search", "sdk-hit", "sdk-range"]) {
+      const projected = frames.at(-1).messages.find(message => message.toolCallId === id);
+      assert.match(projected.content[0].text, /Ephemeral peek consumed/, id);
+    }
+    assert(manager.getBranch().some(entry => entry.message?.toolName === "pi_fold_context"));
     const restored = context.materializeActiveContextState(manager.getBranch(), manager.getSessionId());
     for (const fold of beforeReload.folds) {
       assert(restored.folds.some((candidate) => candidate.id === fold.id &&
@@ -19275,7 +19258,8 @@ async function gateHostPeersAndSdkSession() {
     assert.deepEqual(errors, [], "a real SDK extension handler failed");
     assert.equal(manager.getBranch().filter((entry) => entry.type === "custom" &&
       entry.customType === "pi-fold-context-event" && entry.data.kind === "context.suspend").length, 0);
-    return { hostMajor: 1, frames: frames.length, folds: state.folds.length, exactPeek: true, reload: true };
+    return { hostMajor: 1, frames: frames.length, folds: state.folds.length, exactPeek: true, reload: true,
+      searchPeekRange: true, legacyReplay: true };
   } finally {
     session?.dispose();
     await rm(directory, { recursive: true, force: true });
@@ -21483,7 +21467,7 @@ const gates = [
   [165, "The command and the bar tell the truth about a commit", gateCommitSurfacesTellTheTruth],
   [166, "What a fold frees is priced by the image law", gateFreedMassIsPricedByTheImageLaw],
   [167, "A re-cut span adopts its durable record", gateRecutSpanAdoptsItsDurableRecord],
-  [168, "The status page advertises only actions the schema accepts", gateStatusPageAdvertisesSchemaActions],
+  [168, "Only read actions execute on the registered fold tool", gateReadOnlyFold],
   [169, "Fold composition counts visible mass once", gateFoldCompositionCountsVisibleMass],
   [170, "The fold bar restores without a context event", gateFoldBarRestoresWithoutAContextEvent],
   [171, "The bar's colours are a choice, and every choice stays readable", gateFoldBarPaletteIsAReadableChoice],
