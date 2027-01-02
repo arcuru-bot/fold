@@ -1,5 +1,7 @@
 # Earlier pending-mark commits in Pi 1.5.2
 
+For the later append-only policy, see the [progressive size sweep](progressive-sweep.md). It reruns these controls and recommends 24k/24k for opt-in progressive mode.
+
 **Keep stock.** Lower settings alone got almost the same peak as the raw-work trigger on one long request (51.1k vs 50.7k), while stock never committed. But neither protected a 24k raw tail on the first cut. Both hid a correction and a refusal while leaving the original instruction visible. In the longest history, the raw trigger eventually kept eight recent samples instead of five at a cut, at the cost of more input and more repeated prefill than settings. This is evidence for a tradeoff, not for changing defaults.
 
 ## Reproduce offline
