@@ -15,7 +15,7 @@ const jsonBytes = value => Buffer.byteLength(JSON.stringify(value));
 const messageText = ({ content }) => typeof content === "string" ? content : content[0]?.text;
 const briefId = message => message.role === "user"
   ? /^\[[^\n\]]+ fold (f[\w-]+)\]/.exec(messageText(message))?.[1] : undefined;
-const isBrief = message => Boolean(briefId(message));
+export const isBrief = message => Boolean(briefId(message));
 const briefCount = frame => frame.filter(isBrief).length;
 const contentTokens = messages => messages.reduce((total, message) =>
   ["user", "assistant", "toolResult"].includes(message.role) && !isBrief(message)
