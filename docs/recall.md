@@ -31,7 +31,9 @@ git archive d432b69c791c542da6e610c88ef392311aba4608 extensions | tar -x -C "$fi
 GATES=197 FOLD_SDK_MODULES="$fixture/node_modules" FOLD_LEGACY_EXTENSIONS="$fixture/extensions" npm test
 ```
 
-Each scenario restarts in a fresh process with a temporary home and synthetic session. Pi runs its tool loop and loads Fold normally. A scripted `streamSimple` records provider input instead of sending it. Native compaction is off; Fold uses its defaults with a 48,000-token window and simulated usage (message JSON bytes divided by four, rounded up).
+Pi runs its tool loop and loads Fold normally in a temporary home with a synthetic session. A scripted `streamSimple` records provider input instead of sending it. Native compaction is off. The stock scenarios use a 48,000-token window and simulated usage (message JSON bytes divided by four, rounded up). Each reopens its session in a fresh process.
+
+Gate 197 also exercises [progressive folding](../README.md#progressive-folding-opt-in) with uneven tool batches in a 160,000-token window. It compares the serialized system prompt, tool schemas and messages through the last published brief on every subsequent frame, including after restart. It checks the exact raw suffix and durable chapter sources at each cut. Separate controls pin and release the oldest result and exceed an 88,000-token window with an oversized reserve to isolate the fallback. These checks measure SDK frames, not billed cache hits or model performance.
 
 The first result contains `umbriel` and, outside the search excerpt, a latch value. After two automatic commits, the test verifies that the result is nested and the value is absent from the projected history. It uses only a keyword, then the returned hit and continuations, to reconstruct all 12,036 UTF-16 units in three pages. It also checks tool pairs, raw recent evidence, one-response reads, a sibling with the same keyword, a legacy tool pair, and the order of a decision, correction and refusal.
 

@@ -121,6 +121,7 @@ import {
   DEFAULT_CONTEXT_WINDOW,
   assertThresholdsServable,
   resolveThresholds,
+  resolveProgressive,
   servingBudgetTokens,
   ESTIMATED_BYTES_PER_TOKEN,
   IMAGE_ESTIMATED_TOKENS,
@@ -141,6 +142,7 @@ import type {
   ActiveContextState,
   ActiveContextStateWireV2,
   ActiveContextThresholds,
+  ProgressivePolicy,
   ActiveFold,
   BriefProvenance,
   FoldCandidate,
@@ -190,6 +192,7 @@ import {
 } from "./lib/scheduling.ts";
 import {
   manualFoldCandidate,
+  progressiveChunks,
   oneLine,
   peekedSourceFoldIds,
   snapFoldCandidate,
@@ -303,6 +306,7 @@ export function registerActiveContext(pi: any, options: {
   blacklistAutoFoldTools?: ReadonlySet<string>;
   providerInputBudget?: number;
   thresholds?: ActiveContextThresholds;
+  progressive?: Partial<ProgressivePolicy>;
   /** THE TOOL-CALL DIET's share point (2026-08-24; default 0.50 since 2026-08-28, Shane,
    *  on the sol-20260826-full2 verdict): tool results in the oldest toolFoldThreshold
    *  share of the projected window are clipped IN VIEW at each commit, identified head
@@ -420,6 +424,9 @@ export function registerActiveContext(pi: any, options: {
       commandNames.status === commandNames.fold) {
     throw new Error("Active-context command names must be distinct kebab-case strings");
   }
+  const progressive = resolveProgressive(options.progressive);
+  const progressiveLabel = progressive
+    ? `progressive · chunk ${progressive.chunkTokens} · retain ${progressive.retainTokens}` : undefined;
   let thresholds = resolveThresholds(options.thresholds);
   assertThresholdsServable(thresholds, providerInputBudget ?? servingBudgetTokens(DEFAULT_CONTEXT_WINDOW));
   const stateEntryType = `${entryTypePrefix}-state`;
@@ -934,6 +941,7 @@ export function registerActiveContext(pi: any, options: {
       brand: brandNoun,
       share: input.share,
       percent: input.percent,
+      progressiveLabel,
       commitShare: input.commitShare,
       aimShare: input.aimShare,
       mapped: false, mass: emptyFoldBarMass(),
@@ -1058,7 +1066,8 @@ export function registerActiveContext(pi: any, options: {
       // at its own site, and "a commit has already been weighed against this count" is
       // exactly what a reader needs. Held is lower case because it is not urgent; DUE
       // keeps its shout because it is the one that is about to cost a rewrite.
-      if (share !== null && !ladder.automaticFailure) {
+      if (progressiveLabel) parts.push(progressiveLabel);
+      else if (share !== null && !ladder.automaticFailure) {
         const weighed = ladder.bandTopMeasurement !== null &&
           ladder.bandTopMeasurement === measurements.lastProviderMeasurement;
         // Pi may include a trailing estimate ahead of the last provider count. Being
@@ -1194,6 +1203,7 @@ export function registerActiveContext(pi: any, options: {
     readOnlyContextActions,
     contextWindow: budgetWindowFor(ctx) ?? undefined,
     netBudget: providerInputBudget !== null,
+    progressive,
     thresholds,
   }));
 
@@ -1361,6 +1371,7 @@ export function registerActiveContext(pi: any, options: {
       readOnlyContextActions,
       contextWindow: window,
       netBudget: providerInputBudget !== null,
+      progressive,
       thresholds,
     }));
     derivationMemo.key = key;
@@ -2006,7 +2017,7 @@ export function registerActiveContext(pi: any, options: {
     const lifecyclePhase = ["context", "message-end", "turn-end"].includes(phase) ? "automatic-rung" : phase;
     let selection: Record<string, unknown> = { kind: lifecyclePhase };
     try {
-      if (persistence.state && snapshot && ratio !== null) {
+      if (phase !== "progressive" && persistence.state && snapshot && ratio !== null) {
         const selected = selectAutomaticRung(snapshot, persistence.state, ratio);
         if (selected?.kind === "refold") {
           selection = { kind: "refold", foldId: selected.foldId };
@@ -2373,6 +2384,7 @@ export function registerActiveContext(pi: any, options: {
    * the same object and the agent cannot tell them apart except by when it heard.
    */
   const advanceFoldFrontier = (snapshot: ActiveContextSnapshot): number => {
+    if (progressive) return 0;
     if (!persistence.state) return 0;
     if (ladder.automaticFailure !== null) return 0;
     // A SCAN THAT FOUND NOTHING IS NOT RE-RUN UNTIL SOMETHING CHANGES. Exhausting the
@@ -2603,7 +2615,9 @@ export function registerActiveContext(pi: any, options: {
   ): Promise<{ projected: unknown[]; text: string }> => {
     let measured = projectionExceedsBudget(projected, ctx);
     const rejected = curation.pendingRejection !== null;
-    if (!measured.crowded && !rejected) return { projected, text: measured.text };
+    // In progressive mode neither projected inflow nor a safety margin authorizes
+    // breaking the raw reserve. Only a budget breach or provider rejection does.
+    if (!(progressive ? measured.over : measured.crowded) && !rejected) return { projected, text: measured.text };
     const trigger = measured;
     let reduced = projected;
     let attempts = 0;
@@ -2640,7 +2654,7 @@ export function registerActiveContext(pi: any, options: {
       measured = projectionExceedsBudget(reduced, ctx);
       if (contextBytesAfter >= contextBytesBefore && measured.sizeTokens >= sizeTokensBefore) break;
       reducedAtLeastOnce = true;
-      if (!measured.over && !measured.crowded) break;
+      if (!measured.over && (progressive || !measured.crowded)) break;
     }
     if (reducedAtLeastOnce) {
       ladder.overBudgetReduction = {
@@ -2752,6 +2766,7 @@ export function registerActiveContext(pi: any, options: {
   };
 
   const startPreparation = (snapshot: ActiveContextSnapshot, ratio: number | null, ctx: any): void => {
+    if (progressive) return;
     if (lifecycle.shuttingDown || !persistence.state || ladder.automaticFailure || ratio === null || persistence.state.prepared || ladder.preparing ||
         ratio < snapshot.policy.prepareRatio ||
         !measurements.lastProviderMeasurement || !durableProviderMeasurementMatches(measurements.lastProviderMeasurement)) return;
@@ -3017,14 +3032,18 @@ export function registerActiveContext(pi: any, options: {
     briefProvenance?: "supplied" | "deterministic" | BriefProvenance;
     ctx: any;
     signal?: AbortSignal;
-    maximumSourceChars?: number;
+    origin?: "progressive";
   }): Promise<{ preparedFold: PreparedFold; nextState: ActiveContextState }> => {
     const baseState = input.state ?? persistence.state!;
     const generationAtStart = lifecycle.generation;
     const sessionId = baseState.sessionId;
-    const sourceChars = bytes(encodedFoldSource(input.snapshot, baseState, input.candidate.parts, input.candidate.kind));
-    if (sourceChars > (input.maximumSourceChars ?? USER_RESCUE_MAX_SOURCE_CHARS)) {
-      throw new Error(`Selected fold source is ${sourceChars} bytes; choose a smaller bounded span`);
+    // This cap bounds explicit user rescues. Automatic chapters are selected by
+    // content budget and whole units, including image-bearing tool batches.
+    if (input.origin !== "progressive") {
+      const sourceChars = bytes(encodedFoldSource(input.snapshot, baseState, input.candidate.parts, input.candidate.kind));
+      if (sourceChars > USER_RESCUE_MAX_SOURCE_CHARS) {
+        throw new Error(`Selected fold source is ${sourceChars} bytes; choose a smaller bounded span`);
+      }
     }
     const preparedFold = await prepareFold({
       candidate: input.candidate,
@@ -3503,9 +3522,10 @@ export function registerActiveContext(pi: any, options: {
     phase: string,
     operation: () => Promise<Record<string, unknown> | null>,
   ): Promise<Record<string, unknown> | null> => {
-    const unmeasuredRecovery = phase === "restore-revision-gap" ||
+    const measurementOptional = phase === "restore-revision-gap" ||
+      (progressive && (phase === "progressive" || phase === "projection-budget")) ||
       (phase === "projection-budget" && curation.pendingRejection !== null);
-    if (!persistence.state || (!unmeasuredRecovery && (!measurements.lastProviderMeasurement ||
+    if (!persistence.state || (!measurementOptional && (!measurements.lastProviderMeasurement ||
         !durableProviderMeasurementMatches(measurements.lastProviderMeasurement)))) return null;
     if (ladder.automaticFailure) {
       ladder.automaticFailure.suppressedCallbacks = Math.min(
@@ -3557,6 +3577,38 @@ export function registerActiveContext(pi: any, options: {
   ): Promise<Record<string, unknown> | null> => queueAutomatic(
     snapshot, waiverRatio ?? 1, ctx, trigger, () => runCommitEpoch(snapshot, ctx, trigger, true, waiverRatio),
   );
+  const appendProgressiveChunk = (snapshot: ActiveContextSnapshot, ctx: any) =>
+    queueAutomatic(snapshot, measurements.latestRatio ?? 0, ctx, "progressive", async () => {
+      const state = persistence.state!;
+      if (state.folds.length >= MAX_ACTIVE_FOLD_RECORDS) return null;
+      for (const { candidate, chunk, retained } of progressiveChunks(snapshot, state)) {
+        const { nextState, preparedFold } = await prepareAndCommitExplicit({
+          snapshot, candidate, state, ctx, origin: "progressive",
+        });
+        // Prove progress on the rendered projection, including the new brief, before
+        // publishing. No closing consolidation, tool clips or target-based top-up.
+        const freed = pricedBytes(projectActiveContext(snapshot, state)) -
+          pricedBytes(projectActiveContext(snapshot, nextState));
+        if (freed <= 0) continue;
+        persistence.state = nextState;
+        await persist(ctx);
+        const epoch = {
+          trigger: "progressive", deferred: false, applied_marks: 1,
+          chunk_tokens: estimatedTokens(chunk), retained_tokens: estimatedTokens(retained),
+          freed_bytes: freed, freed_tokens: estimatedTokens(freed), window_tokens: snapshot.contextWindow,
+        };
+        const commit = emit("context.commit", epoch);
+        emit("context.fold", { commit_seq: commit.seq, fold_id: preparedFold.id, fold_kind: candidate.kind,
+          origin: "ladder", brief_provenance: preparedFold.fold.provenance.kind });
+        ladder.lastAutomaticAction = { kind: "progressive", foldIds: [preparedFold.id], sourceIds: [], epoch };
+        instrumentation.mutationsSinceHandoff += 1;
+        instrumentation.lastMutationRequest = instrumentation.requests;
+        instrumentation.lastMutationTokens = currentCapacity(ctx).usedTokens;
+        return epoch;
+      }
+      return null;
+    });
+
   const projectionCandidates = (ctx: any): Array<Record<string, unknown>> => {
     if (lifecycle.shuttingDown || !persistence.state) return [];
     try {
@@ -3788,7 +3840,7 @@ export function registerActiveContext(pi: any, options: {
       // neither of their inputs. What it changes is WHEN the agent learns a fold exists,
       // which is now while the material it covers is still in front of it.
       advanceFoldFrontier(snapshot);
-      if (curation.restoreRevisionGap && !ladder.automaticFailure) {
+      if (!progressive && curation.restoreRevisionGap && !ladder.automaticFailure) {
         mutationAttempted = true;
         const action = await attemptAutomaticCommit(snapshot, ctx, "restore-revision-gap", 1);
         if (action) {
@@ -3799,7 +3851,7 @@ export function registerActiveContext(pi: any, options: {
       }
       // BEFORE the fence, so an ordinary crossing is an ordinary commit and the fence is
       // left holding only the requests that genuinely will not fit.
-      if (await enforceBandTop(snapshot, ctx)) {
+      if (progressive ? await appendProgressiveChunk(snapshot, ctx) : await enforceBandTop(snapshot, ctx)) {
         mutationAttempted = true;
         persistedSucceeded = true;
         try { projected = projectWithAdvisory(snapshot); }
@@ -4325,11 +4377,13 @@ export function registerActiveContext(pi: any, options: {
     // The context event that follows projects and commits on the projection itself, so the
     // boundary is cancelled and folding stays on.
     const currentSnapshot = lifecycle.latestSnapshot;
-    if (!currentSnapshot || currentSnapshot.sessionId !== ctx.sessionManager.getSessionId()) {
+    // Pi's raw transcript estimate cannot authorize rewriting published chapters.
+    // In progressive mode always leave threshold handling to the projection fence.
+    if (progressive || !currentSnapshot || currentSnapshot.sessionId !== ctx.sessionManager.getSessionId()) {
       nativeCompaction.lastThresholdDecision = {
         handled: true,
         retry: false,
-        reason: `${contextBrand(brandNoun)} blocked stock automatic compaction before the first context event; ` +
+        reason: `${contextBrand(brandNoun)} blocked stock automatic compaction${progressive ? "" : " before the first context event"}; ` +
           "the projection is measured when the request is built",
         compactionReason: reason,
         nativeCompactionCompleted: false,
@@ -4752,6 +4806,7 @@ export function registerActiveContext(pi: any, options: {
           chapterPrepareRatio: snapshot.policy.prepareRatio,
           hardFenceRatio: hardFenceRatio(snapshot),
           thresholds: { ...snapshot.thresholds },
+          ...(progressive && { progressive: { ...progressive } }),
           zones: {
             budgetTokens: snapshot.budgetTokens,
           },
@@ -4782,7 +4837,7 @@ export function registerActiveContext(pi: any, options: {
           lastAutomaticAction: ladder.lastAutomaticAction,
           overBudgetReduction: ladder.overBudgetReduction ? clone(ladder.overBudgetReduction) : null,
           curation: {
-            occupancyThreshold: thresholds.maxTarget,
+            occupancyThreshold: progressive ? null : thresholds.maxTarget,
             contextCalls: curation.contextCalls,
             receipts: curation.receipts.map((receipt) => ({ ...receipt })),
           },
@@ -5337,7 +5392,6 @@ export function registerActiveContext(pi: any, options: {
         candidate,
         brief: supplied,
         ctx,
-        maximumSourceChars: USER_RESCUE_MAX_SOURCE_CHARS,
       });
       if (!sessionIdentityStillValid(ctx, stateBefore.sessionId, generationBefore)) {
         throw new Error("Active-context session changed before rescue persistence");

@@ -24,7 +24,7 @@ const assert = Object.assign(
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { cp, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
@@ -16282,6 +16282,10 @@ async function gateHumanSurface() {
       "An absent scalar was written into the file as a default");
     assert.equal(old.settings.preCommitNotice, undefined);
     assert.equal(old.settings.noticeLeadShare, undefined);
+    assert.equal(old.settings.progressive, undefined);
+    settingsModule.saveFoldSettingsFile(path, { progressive: { chunkTokens: 17_000 } });
+    assert.deepEqual(settingsModule.loadFoldSettingsFile(path).progressive, { chunkTokens: 17_000, retainTokens: 24_000 });
+    assert.deepEqual(context.resolveProgressive({ retainTokens: 8_000 }), { chunkTokens: 24_000, retainTokens: 8_000 });
 
     // THE RENAMED KEY IS MIGRATED WITH ITS VALUE, not dropped and not refused (2026-08-30).
     // /fold-settings itself wrote postFoldNotice from 2026-08-27, so refusing it would
@@ -16303,7 +16307,8 @@ async function gateHumanSurface() {
 
     // (e) GATE 140'S LAW STILL HOLDS over the new keys: a bad file is refused by name,
     // never thrown, and LEFT AS WRITTEN so the person can fix what they meant.
-    for (const bad of [{ preCommitNotice: "yes" }, { toolFoldThreshold: "half" }, { toolFoldThreshold: 1 }]) {
+    for (const bad of [{ preCommitNotice: "yes" }, { toolFoldThreshold: "half" }, { toolFoldThreshold: 1 },
+      { progressive: { chunkTokens: 0 } }, { progressive: { retainTokens: -1 } }, { progressive: { typo: 1 } }]) {
       writeFileSync(path, `${JSON.stringify(bad)}\n`);
       const before = readFileSync(path, "utf8");
       const load = settingsModule.readFoldSettingsFile(path);
@@ -21367,16 +21372,30 @@ async function gateRepeatedCutRecovery() {
     if (legacy) await cp(legacy, join(root, "legacy"), { recursive: true });
     const script = join(root, "recovery.mjs");
     await cp(join(projectRoot, "tests/recovery.mjs"), script);
+    function runChild(cwd, mode, phase, extension, timeout) {
+      const run = spawnSync(process.execPath, [script, mode, phase, extension], {
+        cwd, encoding: "utf8", timeout,
+        env: { HOME: cwd, PI_CODING_AGENT_DIR: cwd, PATH: "", TMPDIR: cwd },
+      });
+      assert.equal(run.status, 0, `Pi ${version} ${mode}/${phase}: ${run.error ?? run.signal ?? ""}\n${run.stdout}${run.stderr}`);
+      reports.push(JSON.parse(run.stdout));
+    }
     for (const mode of ["loop", "requests"]) {
       const cwd = await mkdtemp(join(root, mode));
       for (const phase of ["record", "recover"]) {
         const writer = legacy && phase === "record" ? "legacy" : "extensions";
-        const run = spawnSync(process.execPath, [script, mode, phase, writer], {
-          cwd, encoding: "utf8", timeout: 60_000,
-          env: { HOME: cwd, PI_CODING_AGENT_DIR: cwd, PATH: "", TMPDIR: cwd },
-        });
-        assert.equal(run.status, 0, `Pi ${version} ${mode}/${phase}: ${run.error ?? run.signal ?? ""}\n${run.stdout}${run.stderr}`);
-        reports.push(JSON.parse(run.stdout));
+        runChild(cwd, mode, phase, writer, 60_000);
+      }
+    }
+    const { settings } = await import("./progressive.mjs");
+    await cp(join(projectRoot, "tests/progressive.mjs"), join(root, "progressive.mjs"));
+    for (const mode of ["progressive", "progressive-held", "progressive-pressure"]) {
+      const cwd = await mkdtemp(join(root, mode));
+      const dir = join(cwd, ".config/pi-fold");
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "settings.json"), JSON.stringify(settings(mode)));
+      for (const phase of mode === "progressive" ? ["record", "recover"] : ["record"]) {
+        runChild(cwd, mode, phase, "extensions", 30_000);
       }
     }
     return { version, legacyWriter: Boolean(legacy), reports };

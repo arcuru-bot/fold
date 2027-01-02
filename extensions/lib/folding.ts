@@ -780,7 +780,9 @@ export function foldPlaceholder(fold: ActiveFold, state: ActiveContextState, sna
     `[${activeContextBrand(snapshot.brandNoun)} fold ${fold.id}]`,
     foldBrief(fold, state),
     `Topology: kind=${fold.kind}; parent=${parent}; children=${childFoldIds(fold).length}; ` +
-      `previous=${navigation.previous ?? "none"}; next=${navigation.next ?? "none"}.`,
+      // A future sibling must not change a published brief. Live navigation remains in status.
+      `previous=${navigation.previous ?? "none"}` +
+      (snapshot.progressive ? "." : `; next=${navigation.next ?? "none"}.`),
     `Read: ${snapshot.toolName} {"action":"peek","id":"${fold.id}"}`,
     `Search originals: ${snapshot.toolName} {"action":"search","query":"..."}`,
   ].join("\n");

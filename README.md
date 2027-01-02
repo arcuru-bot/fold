@@ -86,6 +86,22 @@ The defaults are the benchmarked setup, so there's nothing you need to tune. To 
 | `noticeLeadShare` | `0.10` | How early that notice arrives |
 | `palette` | `{ map: "batlow", start: 0, end: 1 }` | Fold bar colours: `batlow`, `viridis`, `plasma`, `magma` or `cividis` |
 
+### Progressive folding (opt-in)
+
+Stock remains the default. To try progressive folding, add this key to `~/.config/pi-fold/settings.json` before starting Pi:
+
+```json
+{ "progressive": { "chunkTokens": 24000, "retainTokens": 24000 } }
+```
+
+Each value is a positive integer and defaults independently to 24,000. Remove the key and restart to return to stock. Use a new session when comparing modes: the stock placeholder includes a changing next-sibling link.
+
+Before each request, Fold reserves at least `retainTokens` of the newest raw work in whole units. It replaces the oldest eligible `chunkTokens` outside that reserve with one deterministic chapter, even during a tool loop. Estimates use four bytes per token of message content, with separate image pricing. Prompt overhead, earlier folds and recall results don't fill the reserve. A pin blocks the cut. A live user prompt stays raw, along with any short remainder before it.
+
+Routine cuts (`context.commit` trigger `progressive`) append briefs without consolidating earlier chapters or clipping the tail. Explicit edits and the `projection-budget` fallback can change that prefix. The fallback requires an estimated serving-budget breach or a provider rejection. Search and peek still read the original branch. Briefs can omit instructions or corrections; don't rely on them as a complete task history.
+
+For the offline Pi checks, run `GATES=197 npm test` as described in [recall](docs/recall.md).
+
 ## How it works
 
 **Prefix caches are positional.** A provider replays the longest byte-identical prefix of a prompt, so changing one early byte invalidates everything after it. pi-fold only rewrites the window at a commit; everything else is a pure append.
