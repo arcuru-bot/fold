@@ -6,7 +6,7 @@ import { Socket } from "node:net";
 import { join } from "node:path";
 
 const [, , mode, phase, extension] = process.argv;
-const comparison = phase === "compare" ? await import("./working-set.mjs") : null;
+const comparison = ["compare", "sweep", "resume"].includes(phase) ? await import("./working-set.mjs") : null;
 const progressive = mode?.startsWith("progressive") ? await import("./progressive.mjs") : null;
 const raw = comparison && extension === "raw";
 const legacy = extension === "legacy";
@@ -32,10 +32,11 @@ const decisions = ["Release to blue.", "Correction: release to green instead.", 
 // Keep the fact outside the search excerpt, and both outside the brief.
 const baseResult = n => `sample ${n}\n${"r".repeat(3000)}${n === 1 ? "\numbriel\n" : ""}` +
   `${"r".repeat(3000)}${n === 1 ? `\n${fact}\n` : ""}${"s".repeat(6000)}\nend ${n}`;
-const result = n => progressive ? progressive.sampleResult(mode, baseResult, n) : baseResult(n);
+const result = n => mode === "variable" ? baseResult(n) + '"🪐'.repeat([0, 500, 2300, 1200][(n - 1) % 4]) :
+  progressive ? progressive.sampleResult(mode, baseResult, n) : baseResult(n);
 const call = (name, id, args) => ({ type: "toolCall", name, id, arguments: args });
 const text = value => ({ type: "text", text: value });
-const saved = phase === "recover" ? JSON.parse(readFileSync("restart.json")) : null;
+const saved = phase === "recover" || phase === "resume" ? JSON.parse(readFileSync("restart.json")) : null;
 const manager = saved ? sdk.SessionManager.open(saved.file, cwd) : sdk.SessionManager.create(cwd, cwd);
 const projection = progressive?.probe(manager);
 const foldState = () => context.materializeActiveContextState(manager.getBranch(), manager.getSessionId());
@@ -183,7 +184,10 @@ async function recover(start = 0, newest = saved.n) {
   const early = entries.find(e => e.message?.toolCallId === "sample-1");
   assert(state && early, "restart lost the fold state or the first result");
   assert(manager.getEntries().some(e => e.message?.content === sibling), "missing negative control");
-  if (progressive) {
+  if (comparison) {
+    assert.equal(cuts().length, saved.commits);
+    if (saved.commits) assert(state.folds.some(f => context.flattenFoldRefs(f, state).some(r => r.entryId === early.id)));
+  } else if (progressive) {
     assert(state.folds.some(f => context.flattenFoldRefs(f, state).some(r => r.entryId === early.id)),
       "first result must be inside a chapter after restart");
   } else {
@@ -212,9 +216,10 @@ async function recover(start = 0, newest = saved.n) {
   }
   const { hits } = await invoke({ action: "search", query: "umbriel" });
   const first = frames[start];
-  assert(!JSON.stringify(first).includes(fact), "fact already visible on restart");
+  const hidden = !comparison || saved.commits > 0;
+  if (hidden) assert(!JSON.stringify(first).includes(fact), "fact already visible on restart");
   assert(tool(first, `sample-${newest}`)?.content[0].text === result(newest), "fresh sample lost on restart");
-  if (!progressive) {
+  if (!progressive && !comparison) {
     assert.match(tool(first, "legacy").content[0].text, /Ephemeral peek consumed/);
     assert(!JSON.stringify(first).includes("obsolete-payload"));
   }
@@ -222,7 +227,7 @@ async function recover(start = 0, newest = saved.n) {
   const [hit] = hits;
   assert.equal(hit.role, "toolResult");
   assert(hit.excerpt.length <= 240 && hit.excerpt.includes("umbriel"));
-  assert(!JSON.stringify(frames[start + 1]).includes(fact), "search exposed evidence beyond the excerpt");
+  if (hidden) assert(!JSON.stringify(frames[start + 1]).includes(fact), "search exposed evidence beyond the excerpt");
   const expected = result(1);
   let next = { action: "peek", id: hit.id, chars: 4096 };
   let full = "";
@@ -239,7 +244,7 @@ async function recover(start = 0, newest = saved.n) {
     next = page.next;
   }
   assert(full === expected, `reconstructed ${full.length} units, expected ${expected.length}`);
-  if (mode === "requests" || mode === "progressive-dialogue") {
+  if (["requests", "history", "progressive-dialogue"].includes(mode)) {
     const { hits: [correction, original] } = await invoke({ action: "search", query: "release" });
     const { hits: [refusal] } = await invoke({ action: "search", query: "No." });
     assert(original.order < correction.order && correction.order < refusal.order);
@@ -258,14 +263,27 @@ async function recover(start = 0, newest = saved.n) {
       ["assistant", "Deploy now?"], ["user", decisions[2]]]);
   }
   assert.match(await invoke({ action: "peek", id: saved.other }, true), /stale history reference/);
+  // Low-band controls can commit again during diagnostic reads. A consumed
+  // pair may disappear together only if it was itself folded.
+  const diagnostics = comparison ? cuts().slice(saved.commits).map(e => e.data.trigger) : [];
+  const foldedCalls = new Set();
+  if (diagnostics.length && ["settings", "working"].includes(extension)) {
+    const after = foldState();
+    const ids = new Set(after.folds.flatMap(f => context.flattenFoldRefs(f, after).map(r => r.entryId)));
+    for (const entry of manager.getBranch()) {
+      if (ids.has(entry.id) && entry.message?.role === "toolResult") foldedCalls.add(entry.message.toolCallId);
+    }
+  }
   for (let i = 1; i < reads; i++) {
     for (const frame of frames.slice(start + i * 2)) {
       const consumed = tool(frame, `read-${i}`);
+      if (!consumed && foldedCalls.has(`read-${i}`)) continue;
       assert.match(consumed?.content[0].text, /Ephemeral peek consumed/, `read-${i}`);
       assert(JSON.stringify(consumed).length < 512, `read-${i}: payload retained behind placeholder`);
     }
   }
-  return { folds: state.folds.length, reads, recoveredUnits: full.length };
+  return { folds: state.folds.length, reads, recoveredUnits: full.length,
+    ...(comparison ? { diagnostics, newestFolded: foldedCalls.has(`sample-${newest}`) } : {}) };
 }
 
 async function runProgressive() {
@@ -296,6 +314,7 @@ try {
   assert.equal(session.getActiveToolNames().includes(toolName), !raw, toolName);
   assert(!session.getActiveToolNames().includes(legacy ? "fold" : "pi_fold_context"));
   const report = comparison ? await comparison.measure({ session, manager, frames, sizes, fact, decisions, result, call, text, tool,
+    cutFrames, saved, recover, leaveSibling,
     respond(fn) { reply = fn; } }) : progressive ? await runProgressive() : saved ? await recover() : await record();
   frames.forEach(checkPairs);
   assert.deepEqual(errors, []);
