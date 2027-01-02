@@ -239,7 +239,7 @@ async function recover(start = 0, newest = saved.n) {
     next = page.next;
   }
   assert(full === expected, `reconstructed ${full.length} units, expected ${expected.length}`);
-  if (mode === "requests") {
+  if (mode === "requests" || mode === "progressive-dialogue") {
     const { hits: [correction, original] } = await invoke({ action: "search", query: "release" });
     const { hits: [refusal] } = await invoke({ action: "search", query: "No." });
     assert(original.order < correction.order && correction.order < refusal.order);
@@ -253,7 +253,8 @@ async function recover(start = 0, newest = saved.n) {
       }
       next = page.next;
     }
-    assert.deepEqual(dialogue, [["user", decisions[0]], ["user", decisions[1]],
+    const intervening = progressive ? Array.from({ length: 5 }, (_, i) => ["user", `Collect sample ${i + 2}.`]) : [];
+    assert.deepEqual(dialogue, [["user", decisions[0]], ...intervening, ["user", decisions[1]],
       ["assistant", "Deploy now?"], ["user", decisions[2]]]);
   }
   assert.match(await invoke({ action: "peek", id: saved.other }, true), /stale history reference/);
@@ -269,7 +270,7 @@ async function recover(start = 0, newest = saved.n) {
 
 async function runProgressive() {
   const { checkpoint, newest, ...report } = await progressive.run({
-    mode, session, manager, frames, sizes, projection, saved, result, call, text, leaveSibling, foldState,
+    mode, session, manager, frames, sizes, projection, saved, result, call, text, decisions, leaveSibling, foldState,
     respond(fn) { reply = fn; },
     chapterSources() {
       const entries = manager.getBranch();

@@ -1,6 +1,7 @@
 // Run with node tests/working-set.mjs. Gate 197's child imports this same
 // file in a throwaway profile for each arm. Never load live Pi settings.
 import assert from "node:assert/strict";
+import { assertDialogue, settings } from "./progressive.mjs";
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -133,6 +134,11 @@ export async function measure({ session, manager, frames, sizes, fact, decisions
   assert.equal(cuts.length, applied.length, "commit without visible sample removal or vice versa");
   if (cuts.length) assert(!JSON.stringify(frames[cuts[0].frame - 1]).includes(fact));
   const final = JSON.stringify(frames.at(-1));
+  if (arm === "progressive") {
+    assert(cuts.length >= 2 && applied.every(event => event.trigger === "progressive"));
+    assert(cuts.every(cut => cut.work >= settings().progressive.retainTokens));
+    for (const frame of frames.slice(4)) assertDialogue(frame, decisions);
+  }
   const input = sizes.map(tokens);
   assert(Math.max(...input) < windowSize * (mode === "loop" ? 0.8 : 1));
   const report = { arm, count, peak: Math.max(...input), cumulative: sum(input), earliest, repeated, cuts,
@@ -184,13 +190,13 @@ function run(scenario, variant) {
     symlinkSync(modules, join(root, "node_modules"), "dir");
     cpSync("extensions", join(root, "extensions"), { recursive: true });
     instrument(root, scenario, variant);
-    for (const name of ["recovery.mjs", "working-set.mjs"]) cpSync(join("tests", name), join(root, name));
+    for (const name of ["recovery.mjs", "working-set.mjs", "progressive.mjs"]) cpSync(join("tests", name), join(root, name));
     const cwd = mkdirSync(join(root, "home"), { recursive: true });
-    if (variant === "settings") {
+    if (variant === "settings" || variant === "progressive") {
       const budget = scenario === "pinned" ? 240000 - 16384 : 144000;
       const dir = join(cwd, ".config/pi-fold");
       mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, "settings.json"), JSON.stringify({ thresholds: {
+      writeFileSync(join(dir, "settings.json"), JSON.stringify(variant === "progressive" ? settings() : { thresholds: {
         maxTarget: 48000 / budget, minTarget: 24000 / budget, consolidateAfter: 10, minFoldChars: 8000,
       } }));
     }
@@ -206,8 +212,12 @@ function run(scenario, variant) {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  for (const scenario of ["pinned", "loop", "requests", "history"]) {
-    if (scenario !== "history") run(scenario, "raw");
-    for (const variant of ["stock", "settings", "working"]) run(scenario, variant);
+  if (mode === "progressive") {
+    for (const scenario of ["requests", "history"]) run(scenario, "progressive");
+  } else {
+    for (const scenario of ["pinned", "loop", "requests", "history"]) {
+      if (scenario !== "history") run(scenario, "raw");
+      for (const variant of ["stock", "settings", "working"]) run(scenario, variant);
+    }
   }
 }

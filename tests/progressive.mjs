@@ -24,7 +24,18 @@ const sampleId = n => `sample-${n}`;
 const number = id => Number(id.slice("sample-".length));
 export const sampleArgs = n => n === 1 ? { n } : { n, pad: '"🪐'.repeat(100 * (n % 5)) };
 
+export function assertDialogue(frame, decisions) {
+  const visible = frame.filter(m => m.role === "user" || m.role === "assistant").map(messageText).join("\n");
+  let previous = -1;
+  for (const line of [decisions[0], decisions[1], "Deploy now?", decisions[2]]) {
+    const index = visible.indexOf(line);
+    assert(index > previous && index === visible.lastIndexOf(line), `missing, repeated or out of order: ${line}`);
+    previous = index;
+  }
+}
+
 export function sampleResult(mode, base, n) {
+  if (mode === "progressive-dialogue") return base(n);
   if (mode === "progressive-held") return base(n) + "h".repeat(n === 1 ? 87_000 : 40_000);
   if (mode === "progressive-pressure") return base(n) + "p".repeat(16_000);
   // Even without cuts, keep the separator fixtures below the pressure fence.
@@ -57,7 +68,7 @@ export function probe(manager) {
   };
 }
 
-export async function run({ mode, session, manager, frames, sizes, projection, saved, result, call, text, respond, chapterSources, leaveSibling, foldState }) {
+export async function run({ mode, session, manager, frames, sizes, projection, saved, result, call, text, decisions, respond, chapterSources, leaveSibling, foldState }) {
   let latest = saved?.n ?? 0;
   const sample = () => call("sample", sampleId(++latest), sampleArgs(latest));
   async function collect(count, prompt) {
@@ -194,18 +205,39 @@ export async function run({ mode, session, manager, frames, sizes, projection, s
     return { cutSizes };
   }
 
-  await collect(saved ? 12 : 57, saved ? resume : open);
+  const dialogue = mode === "progressive-dialogue";
+  const oversized = `Additional constraint: ${"x".repeat(2100)}. Keep the freeze.`;
+  if (dialogue && !saved) {
+    // Put the correction and refusal behind enough tool heads and assistant
+    // notes to exhaust the ordinary chapter brief, still within one chunk.
+    const prompts = [decisions[0], ...Array.from({ length: 5 }, (_, i) => `Collect sample ${i + 2}.`), ...decisions.slice(1)];
+    for (const [i, prompt] of prompts.entries()) {
+      respond(() => latest === i ? sample() : text(prompt === decisions[1] ? "Deploy now?" : "Observation. ".repeat(15)));
+      await session.prompt(prompt);
+    }
+    assert.equal(frames.length, 16);
+    await collect(0, oversized); // Too large for a brief; resume folding beyond it.
+    assert.equal(projection.commits().length, 0);
+  }
+  const start = frames.length;
+  const initial = latest;
+  await collect(dialogue ? 32 : saved ? 12 : 57, saved ? resume : open);
   let { checkpoint = null, dropped = 0, briefs = 0 } = saved ?? {};
   const cutSizes = [];
   let minTail = Infinity;
   let sawRetainShortfall = false;
   const chapters = [];
   for (const [i, frame] of frames.entries()) {
+    if (i < start) continue;
+    if (dialogue) {
+      assertDialogue(frame, decisions);
+      assertOpen(frame, oversized);
+    }
     if (checkpoint) assert.equal(projection.prefix(i, checkpoint.length), checkpoint.bytes,
       `frame ${i}: provider prefix through earlier briefs changed`);
     assertOpen(frame, saved ? resume : open);
     const pairs = exactPairs(frame);
-    const last = (saved?.n ?? 0) + i;
+    const last = initial + i - start;
     const gone = last - pairs.length;
     assert(gone >= dropped, `frame ${i}: a folded result reappeared`);
     assert.deepEqual(pairs.map(pair => pair.n), Array.from({ length: pairs.length }, (_, j) => gone + j + 1),
@@ -251,11 +283,11 @@ export async function run({ mode, session, manager, frames, sizes, projection, s
     /Recent automatic context actions/.test(messageText(message)))), "routine cut projected an automatic receipt");
   assert(Math.max(...sizes) / 4 < 0.8 * windowSize(mode), "routine cuts needed a pressure crossing");
   if (!saved) {
-    assert(sawRetainShortfall, "fixture never tested a chunk with an insufficient tail");
-    assert.equal(chapters[0]?.through, 3, "first chapter must count assistant call content as well as results");
+    if (!dialogue) assert(sawRetainShortfall, "fixture never tested a chunk with an insufficient tail");
+    assert.equal(chapters[0]?.through, dialogue ? 8 : 3, "unexpected first chapter boundary");
     // The stock default consolidates after ten roots. Every old brief must still
     // be present, unchanged and in order after passing that count.
-    assert(cutSizes.length > 10, `only ${cutSizes.length} routine cuts`);
+    assert(cutSizes.length > (dialogue ? 1 : 10), `only ${cutSizes.length} routine cuts`);
     const other = leaveSibling();
     manager.appendCustomEntry("fixture-resume");
     writeFileSync("restart.json", JSON.stringify({ file: manager.getSessionFile(), n: latest, checkpoint, dropped, briefs, other }));
