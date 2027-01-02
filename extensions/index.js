@@ -10,9 +10,11 @@ export {
   saveFoldSettingsFile,
 } from "./settings.ts";
 
+export { resolveFoldStrategy } from "./lib/policy.ts";
+
 const PUBLIC_OPTIONS = Object.freeze([
   "thresholds", "providerInputBudget", "blacklistAutoFoldTools", "toolFoldThreshold",
-  "preCommitNotice", "noticeLeadShare", "palette", "progressive",
+  "preCommitNotice", "noticeLeadShare", "palette", "progressive", "strategy", "sessionStrategy",
 ]);
 
 const GENERATOR_DELETED = "the model brief generator is deleted (2026-08-14): across 15 sealed " +
@@ -86,5 +88,17 @@ export function registerPiFold(pi, options = {}) {
 // neither, and an npm install had no /fold-settings and ignored the file it would write.
 export default function piFold(pi, options = loadFoldSettingsFile()) {
   registerFoldSettings(pi);
-  return registerPiFold(pi, options);
+  return registerPiFold(pi, {
+    // The session, not a freshly reloaded settings file, owns the strategy.
+    sessionStrategy(ctx, next) {
+      const manager = ctx.sessionManager;
+      const type = "pi-fold-strategy";
+      const marker = (manager.getEntries?.() ?? manager.getBranch()).find(entry =>
+        entry.type === "custom" && entry.customType === type);
+      if (marker) return marker.data.strategy;
+      pi.appendEntry(type, { strategy: next });
+      return next;
+    },
+    ...options,
+  });
 }

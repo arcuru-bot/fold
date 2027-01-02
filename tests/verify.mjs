@@ -16283,8 +16283,12 @@ async function gateHumanSurface() {
     assert.equal(old.settings.preCommitNotice, undefined);
     assert.equal(old.settings.noticeLeadShare, undefined);
     assert.equal(old.settings.progressive, undefined);
+    assert.equal(old.settings.strategy, undefined);
+    assert.equal(piFold.resolveFoldStrategy(old.settings), "stock");
+    assert.equal(piFold.resolveFoldStrategy(old.settings, "progressive"), "progressive");
     settingsModule.saveFoldSettingsFile(path, { progressive: { chunkTokens: 17_000 } });
     assert.deepEqual(settingsModule.loadFoldSettingsFile(path).progressive, { chunkTokens: 17_000, retainTokens: 24_000 });
+    assert.equal(piFold.resolveFoldStrategy(settingsModule.loadFoldSettingsFile(path)), "progressive");
     assert.deepEqual(context.resolveProgressive({ retainTokens: 8_000 }), { chunkTokens: 24_000, retainTokens: 8_000 });
 
     // THE RENAMED KEY IS MIGRATED WITH ITS VALUE, not dropped and not refused (2026-08-30).
@@ -16308,7 +16312,7 @@ async function gateHumanSurface() {
     // (e) GATE 140'S LAW STILL HOLDS over the new keys: a bad file is refused by name,
     // never thrown, and LEFT AS WRITTEN so the person can fix what they meant.
     for (const bad of [{ preCommitNotice: "yes" }, { toolFoldThreshold: "half" }, { toolFoldThreshold: 1 },
-      { progressive: { chunkTokens: 0 } }, { progressive: { retainTokens: -1 } }, { progressive: { typo: 1 } }]) {
+      { strategy: "unknown" }, { strategy: null }, { progressive: { chunkTokens: 0 } }, { progressive: { retainTokens: -1 } }, { progressive: { typo: 1 } }]) {
       writeFileSync(path, `${JSON.stringify(bad)}\n`);
       const before = readFileSync(path, "utf8");
       const load = settingsModule.readFoldSettingsFile(path);
@@ -19910,7 +19914,66 @@ async function gatePackageEntryIsTheWholeDeployment() {
     await runtime.commands.get("fold-settings").handler("", runtime.ctx);
     assert(screen?.render(120).join("\n").includes("takes effect at once"),
       "/fold-settings did not find the runtime the package entry registered");
-    return { commands: registered.length, commitPoint: "45%", live: true };
+    const path = join(scratch, ".config", "pi-fold", "settings.json");
+    const read = () => entry.loadFoldSettingsFile(path);
+    const original = read();
+    const render = () => screen.render(140).join("\n");
+    assert.match(render(), /Current: Stock.*New sessions: Stock/);
+    screen.handleInput("\x1b[A"); // New sessions
+    screen.handleInput("\x1b[C");
+    assert.equal(read().strategy, "progressive");
+    assert.match(render(), /Current: Stock.*New sessions: Progressive/);
+    screen.handleInput("\x1b[B"); // Chunk
+    screen.handleInput("\x1b[C");
+    assert.deepEqual(read().progressive, { chunkTokens: 36_000, retainTokens: 24_000 });
+    assert.deepEqual(read().thresholds, original.thresholds);
+    await project(runtime);
+    assert.match(runtime.statuses.at(-1).text, /commit at 45%/);
+
+    // The same file now chooses Progressive on a fresh host. Save Stock,
+    // reopen, and edit the still-active policy without changing that choice.
+    const fresh = makeRuntime(makeFixture({ turns: 2, resultChars: 500, sessionId: "fresh" }), { packageEntry: entry });
+    fresh.ctx.ui.custom = runtime.ctx.ui.custom;
+    await startRuntime(fresh);
+    await project(fresh);
+    const openSettings = () => fresh.commands.get("fold-settings").handler("", fresh.ctx);
+    await openSettings();
+    assert.match(render(), /Current: Progressive .*36000.*24000/);
+    screen.handleInput("\x1b[D");
+    assert.equal(entry.resolveFoldStrategy(read(), "progressive"), "stock");
+    await openSettings();
+    assert.match(render(), /Current: Progressive .*New sessions: Stock/);
+    screen.handleInput("\x1b[B");
+    await mkdir(`${path}.tmp`);
+    screen.handleInput("\x1b[D");
+    assert.match(render(), /Not saved/);
+    assert.equal(read().progressive.chunkTokens, 36_000);
+    assert.match(fresh.statuses.at(-1).text, /progressive · chunk 36000 · retain 24000/);
+    await rm(`${path}.tmp`, { recursive: true });
+    screen.handleInput("\x1b[D");
+    assert.equal(read().progressive.chunkTokens, 24_000, "failed keystroke advanced the draft");
+    for (const key of ["\r", ..."17500", "\r"]) screen.handleInput(key);
+    assert.deepEqual(read(), { ...original, strategy: "stock", progressive: { chunkTokens: 17_500, retainTokens: 24_000 } });
+    assert.match(fresh.statuses.at(-1).text, /progressive · chunk 17500 · retain 24000/);
+    assert.throws(() => context.applyLiveSettings(fresh.pi, { progressive: { chunkTokens: 1, retainTokens: 0 } }), /positive whole/);
+    await openSettings();
+    assert.match(render(), /Current: Progressive .*17500.*24000.*New sessions: Stock/);
+    // A wrapper owns its marker. The deployment fallback is not a saved choice.
+    const wrapperPath = join(scratch, "wrapper.json");
+    const wrapper = { default(pi) {
+      const settings = entry.loadFoldSettingsFile(wrapperPath);
+      entry.registerFoldSettings(pi, { settingsPath: wrapperPath, defaultStrategy: "progressive" });
+      return entry.registerPiFold(pi, { ...settings, strategy: entry.resolveFoldStrategy(settings, "progressive"),
+        sessionStrategy: () => "stock" });
+    } };
+    const pinned = makeRuntime(fresh.built, { packageEntry: wrapper });
+    pinned.ctx.ui.custom = runtime.ctx.ui.custom;
+    await startRuntime(pinned);
+    await pinned.commands.get("fold-settings").handler("", pinned.ctx);
+    assert.match(render(), /Current: Stock.*New sessions: Progressive/);
+    screen.handleInput("\x1b[C");
+    assert.deepEqual(entry.loadFoldSettingsFile(wrapperPath), { strategy: "stock" });
+    return { commands: registered.length, commitPoint: "45%", live: true, strategy: read().strategy };
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
@@ -21390,13 +21453,13 @@ async function gateRepeatedCutRecovery() {
     const { settings } = await import("./progressive.mjs");
     await cp(join(projectRoot, "tests/progressive.mjs"), join(root, "progressive.mjs"));
     const modes = ["progressive-dialogue", "progressive-clip", "progressive-gap", "progressive",
-      "progressive-held", "progressive-pressure"];
+      "progressive-held", "progressive-pressure", "progressive-live"];
     for (const mode of modes) {
       const cwd = await mkdtemp(join(root, mode));
       const dir = join(cwd, ".config/pi-fold");
       await mkdir(dir, { recursive: true });
       await writeFile(join(dir, "settings.json"), JSON.stringify(settings(mode)));
-      for (const phase of mode === "progressive" || mode === "progressive-dialogue" ? ["record", "recover"] : ["record"]) {
+      for (const phase of ["progressive", "progressive-dialogue", "progressive-live"].includes(mode) ? ["record", "recover"] : ["record"]) {
         runChild(cwd, mode, phase, "extensions", 30_000);
       }
     }

@@ -298,7 +298,7 @@ async function runProgressive() {
         .map(fold => [fold.id, context.flattenFoldRefs(fold, state).map(ref => byId.get(ref.entryId))]));
     },
   });
-  if (!saved) return report;
+  if (!saved || mode === "progressive-live") return report;
   const start = frames.length;
   const recall = await recover(start, newest);
   for (let i = start; i < frames.length; i++) {
@@ -309,7 +309,7 @@ async function runProgressive() {
 
 try {
   await session.bindExtensions({ onError: error => errors.push(error),
-    ...(["progressive-held", "progressive-gap", "progressive-clip"].includes(mode)
+    ...(["progressive-held", "progressive-gap", "progressive-clip", "progressive-live"].includes(mode)
       ? { uiContext: progressive.editorUi(manager, mode, foldState) } : {}) });
   assert.equal(session.getActiveToolNames().includes(toolName), !raw, toolName);
   assert(!session.getActiveToolNames().includes(legacy ? "fold" : "pi_fold_context"));
