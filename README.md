@@ -88,19 +88,42 @@ The defaults are the benchmarked setup, so there's nothing you need to tune. To 
 
 ### Progressive folding (opt-in)
 
-Stock remains the default. To try progressive folding, add this key to `~/.config/pi-fold/settings.json` before starting Pi:
+Open `/fold-settings` and change **New sessions** from Stock (the standalone default) to Progressive. The header shows both the current and saved strategies. Fold pins the strategy on first use in a session (`pi-fold-strategy`), so reloading or resuming that session won't switch it. Older sessions without a marker take the configured strategy on first load.
+
+Use ←/→ to step **Progressive chunk** and **Minimum recent raw** independently through 12,000, 24,000 and 36,000 tokens. Enter accepts any positive whole token count. Both default to 24,000. Each edit saves immediately. In a progressive session the next folding opportunity uses the new sizes, even if you've selected Stock for new sessions. Edits don't recut published chapters or change a cut already underway. In Stock, sizes only configure future progressive sessions.
+
+For example, in `~/.config/pi-fold/settings.json`:
 
 ```json
-{ "progressive": { "chunkTokens": 24000, "retainTokens": 24000 } }
+{ "strategy": "progressive", "progressive": { "chunkTokens": 24000, "retainTokens": 24000 } }
 ```
 
-Each value is a positive integer and defaults independently to 24,000. Remove the key and restart to return to stock. Use a new session when comparing modes: the stock placeholder includes a changing next-sibling link.
+A `progressive` object without `strategy` still opts in. Explicit `"strategy": "stock"` wins without deleting the sizes. An absent `strategy` stays absent on read.
 
 Before each request, Fold reserves at least `retainTokens` of the newest raw work in whole units. It replaces the oldest eligible `chunkTokens` outside that reserve with one deterministic chapter, even during a tool loop. Estimates use four bytes per token of message content, with separate image pricing. Prompt overhead, earlier folds, clipped batches and recall results don't fill the reserve. Folding can resume after the active user prompt, an inert transcript gap or an already clipped batch, leaving the separator and any short remainder in place. It never crosses a pin or pending mark, even on a separator.
 
 Routine cuts (`context.commit` trigger `progressive`) append briefs without consolidating earlier chapters or clipping the tail. Explicit edits and the `projection-budget` fallback can change that prefix. The fallback requires an estimated serving-budget breach or a provider rejection. Search and peek still read the original branch. New routine chapters quote user text in order, dropping tool heads and then assistant notes to make room. If the user text alone won't fit, Fold leaves that unit and the preceding partial chunk raw and looks for a chunk beyond them. This can delay cuts. Older briefs and emergency folds can still omit corrections.
 
 For the offline Pi checks, run `GATES=197 npm test` as described in [recall](docs/recall.md).
+
+#### Wrapper registration
+
+A wrapper with its own session marker can use these named exports instead of the default extension. Use the same Pi host and file for both registrations:
+
+```js
+const settings = loadFoldSettingsFile(settingsPath);
+const defaultStrategy = "progressive";
+registerFoldSettings(pi, { settingsPath, defaultStrategy });
+registerPiFold(pi, {
+  ...settings,
+  strategy: resolveFoldStrategy(settings, defaultStrategy),
+  sessionStrategy(ctx, next) {
+    return readOrPinStrategy(ctx, next); // wrapper supplies this function
+  },
+});
+```
+
+`resolveFoldStrategy` uses the fallback only if neither key is present. `sessionStrategy` runs synchronously at `session_start`, before Fold loads the session. Return the existing marker's `"stock"` or `"progressive"`; only store and return `next` if there's no marker. If the wrapper already knows the pinned strategy at registration, pass it as `strategy` and omit the callback. Keep the `progressive` object in either case: it supplies the sizes independently of the marker.
 
 ## How it works
 

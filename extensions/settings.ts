@@ -27,10 +27,12 @@ import {
 	servingBudgetTokens,
 	ThresholdPolicyError,
 	type ActiveContextThresholds,
+	resolveFoldStrategy,
 	resolveProgressive,
+	type FoldStrategy,
 	type ProgressivePolicy,
 } from "./lib/policy.ts";
-import { applyLiveSettings, liveSettingsReachable } from "./lib/live-settings.ts";
+import { applyLiveSettings, currentFoldPolicy, liveSettingsReachable } from "./lib/live-settings.ts";
 import {
 	COLOUR_MAP_NAMES,
 	DEFAULT_FOLD_BAR_PALETTE,
@@ -48,6 +50,7 @@ export const DEFAULT_FOLD_SETTINGS_PATH = join(
 
 export interface FoldSettingsFile {
 	thresholds?: ActiveContextThresholds;
+	strategy?: FoldStrategy;
 	progressive?: Partial<ProgressivePolicy>;
 	// TWO INDEPENDENT SCALARS, NOT A SECOND WHOLE-OBJECT (2026-08-28). The thresholds
 	// object is stored whole because its fields carry cross-field invariants and a partial
@@ -81,7 +84,12 @@ const SCALAR_FIELDS = ["toolFoldThreshold", "preCommitNotice", "noticeLeadShare"
 // The three rows that edit the palette object, each naming the field it moves.
 const PALETTE_FIELDS = { paletteMap: "map", paletteStart: "start", paletteEnd: "end" } as const;
 
-export type FoldSettingId = typeof THRESHOLD_FIELDS[number] | typeof SCALAR_FIELDS[number] | keyof typeof PALETTE_FIELDS;
+export type FoldSettingId = typeof THRESHOLD_FIELDS[number] | typeof SCALAR_FIELDS[number] | keyof typeof PALETTE_FIELDS
+	| "strategy" | keyof ProgressivePolicy;
+
+function isSize(id: FoldSettingId): id is keyof ProgressivePolicy {
+	return id === "chunkTokens" || id === "retainTokens";
+}
 
 function isThresholdField(id: FoldSettingId): id is typeof THRESHOLD_FIELDS[number] {
 	return (THRESHOLD_FIELDS as readonly string[]).includes(id);
@@ -99,6 +107,16 @@ export function applyFoldSettingsEdit(
 	id: FoldSettingId,
 	rawValue: string,
 ): { ok: true; draft: FoldSettingsFile } | { ok: false; error: string } {
+	if (id === "strategy" || isSize(id)) {
+		try {
+			if (id === "strategy") {
+				const strategy = resolveFoldStrategy({ strategy: rawValue.trim().toLowerCase() });
+				return { ok: true, draft: { ...draft, strategy } };
+			}
+			const progressive = resolveProgressive({ ...draft.progressive, [id]: Number(rawValue.trim()) });
+			return { ok: true, draft: { ...draft, progressive } };
+		} catch (error: any) { return { ok: false, error: error.message }; }
+	}
 	if (id === "preCommitNotice") {
 		const raw = rawValue.trim().toLowerCase();
 		if (raw !== "true" && raw !== "false") {
@@ -244,14 +262,18 @@ export function readFoldSettingsFile(path: string = DEFAULT_FOLD_SETTINGS_PATH):
 		dropped = true;
 	}
 	for (const key of Object.keys(parsed)) {
-		if (key === "thresholds" || key === "palette" || key === "progressive" || (SCALAR_FIELDS as readonly string[]).includes(key)) continue;
+		if (key === "thresholds" || key === "palette" || key === "strategy" || key === "progressive" || (SCALAR_FIELDS as readonly string[]).includes(key)) continue;
 		if (RETIRED_FILE_KEYS.includes(key)) { delete parsed[key]; dropped = true; continue; }
 		return refused(`fold settings file has no ${key} field: the surface is ` +
-			`thresholds, ${SCALAR_FIELDS.join(", ")}, palette, progressive`);
+			`thresholds, ${SCALAR_FIELDS.join(", ")}, palette, strategy, progressive`);
 	}
 	// The two scalars are validated the same way the editor validates them, through the
 	// one path, so a hand-edited file cannot hold a value the screen would refuse.
 	const scalars: FoldSettingsFile = {};
+	if (parsed.strategy !== undefined) {
+		try { scalars.strategy = resolveFoldStrategy(parsed); }
+		catch (error: any) { return refused(`fold settings strategy is invalid: ${error.message}`); }
+	}
 	if (parsed.progressive !== undefined) {
 		try { scalars.progressive = resolveProgressive(parsed.progressive); }
 		catch (error: any) { return refused(`fold settings progressive is invalid: ${error?.message ?? error}`); }
@@ -311,6 +333,7 @@ export function loadFoldSettingsFile(path: string = DEFAULT_FOLD_SETTINGS_PATH):
 export function saveFoldSettingsFile(path: string, settings: FoldSettingsFile): void {
 	const clean: FoldSettingsFile = {};
 	if (settings.thresholds !== undefined) clean.thresholds = settings.thresholds;
+	if (settings.strategy !== undefined) clean.strategy = resolveFoldStrategy(settings);
 	if (settings.progressive !== undefined) clean.progressive = resolveProgressive(settings.progressive);
 	// Written only when SET. An absent scalar means the package default, and writing the
 	// default out would pin today's value into a file that should follow the package.
@@ -336,7 +359,12 @@ interface EditorRow {
 // description now says what the setting DOES to their session; the option name stays in
 // parentheses as the bridge to the README table and to registerPiFold, which document
 // these exact names.
-const EDITOR_ROWS: readonly EditorRow[] = [
+const STRATEGY_ROW: EditorRow = { id: "strategy", label: "New sessions", description: "Choose Stock or Progressive for new sessions only. This session keeps its strategy." };
+const SIZE_ROWS: readonly EditorRow[] = [
+	{ id: "chunkTokens", label: "Progressive chunk", description: "How many tokens of older work to fold into one chapter (chunkTokens)" },
+	{ id: "retainTokens", label: "Minimum recent raw", description: "Keep at least this many recent tokens raw, in whole units (retainTokens)" },
+];
+const STOCK_ROWS: readonly EditorRow[] = [
 	{ id: "maxTarget", label: "Start folding at", description: "How full the window gets before pi-fold folds. Nothing moves below this (maxTarget)" },
 	{ id: "minTarget", label: "Fold down to", description: "How empty a fold leaves the window. The gap between the two sets how often folding runs (minTarget)" },
 	{ id: "consolidateAfter", label: "Folds per group", description: "Once this many folds are visible, pi-fold groups them under one (consolidateAfter)" },
@@ -344,6 +372,8 @@ const EDITOR_ROWS: readonly EditorRow[] = [
 	{ id: "toolFoldThreshold", label: "Clip old tool results", description: "The oldest share of the window shows tool results shortened, still recoverable in full. Off keeps them whole (toolFoldThreshold)" },
 	{ id: "preCommitNotice", label: "Tell the model before folding", description: "Show the model the window's status once as a fold approaches: what is staged, what is pinned, what it can change. Off is what the measured runs used (preCommitNotice)" },
 	{ id: "noticeLeadShare", label: "How early to tell it", description: "How far below the folding point that status appears. Only used when the notice is on (noticeLeadShare)" },
+];
+const PALETTE_ROWS: readonly EditorRow[] = [
 	// THE BAR'S COLOURS ARE A CHOICE (Shane 2026-09-06). Three rows over one stored object:
 	// which map, and where on it the two ends of the ramp sit. The status line repaints on
 	// every step, so the bar itself is the preview.
@@ -394,6 +424,7 @@ function shareCandidates(): number[] {
 // The lattice a row steps along, as numbers. Display belongs to rowDisplayValue and
 // only to it: this list is stepped, never shown.
 function allowedValues(id: FoldSettingId, thresholds: ActiveContextThresholds, palette: FoldBarPalette): number[] {
+	if (isSize(id)) return [12_000, 24_000, 36_000];
 	if (id === "toolFoldThreshold") return TOOL_FOLD_CHOICES;
 	// Each end of the ramp may step anywhere on the map except onto the other end: the
 	// cross-field rule is the filter, so stepping across the other end is one keypress.
@@ -420,6 +451,8 @@ function rowRawValue(settings: FoldSettingsFile, id: FoldSettingId): string {
 	// A SCALAR THAT IS ABSENT READS AS THE PACKAGE DEFAULT, never as zero or false. The
 	// file omits what was never set on purpose, so the screen has to supply the same
 	// value the runtime would, or the row would show a setting nobody chose.
+	if (id === "strategy") return resolveFoldStrategy(settings);
+	if (isSize(id)) return String(resolveProgressive(settings.progressive ?? {})![id]);
 	if (isPaletteField(id)) return String((settings.palette ?? DEFAULT_FOLD_BAR_PALETTE)[PALETTE_FIELDS[id]]);
 	if (!isThresholdField(id)) {
 		if (id === "toolFoldThreshold") return String(settings.toolFoldThreshold ?? DEFAULT_TOOL_FOLD_THRESHOLD);
@@ -432,6 +465,8 @@ function rowRawValue(settings: FoldSettingsFile, id: FoldSettingId): string {
 
 function rowDisplayValue(settings: FoldSettingsFile, id: FoldSettingId, budgetTokens: number): string {
 	const raw = rowRawValue(settings, id);
+	if (id === "strategy") return raw === "stock" ? "Stock" : "Progressive";
+	if (isSize(id)) return `${Number(raw).toLocaleString("en-US")} tokens`;
 	if (id === "preCommitNotice") return raw === "true" ? "on" : "off";
 	if (id === "noticeLeadShare") {
 		// STATED AS THE DISTANCE IT IS, in the same dialect as the two band rows: a share of
@@ -528,12 +563,16 @@ class FoldValueEditor extends Container {
 	}
 }
 
-// The /fold-settings screen itself: a SettingsList over the four rows, styled off
+// The /fold-settings screen itself: a SettingsList over the relevant rows, styled off
 // the live theme, with every applied change persisted immediately the way Pi's own
 // /settings persists. Left/right STEPS the selected row through its allowed
 // increments (clamped at the range ends); Enter opens an exact-value editor.
 export class FoldSettingsEditor extends Container {
-	private readonly settingsList: SettingsList;
+	private settingsList!: SettingsList;
+	private rows: readonly EditorRow[] = [];
+	private readonly list = new Container();
+	private readonly heading = new Text("", 0, 0);
+	private readonly error = new Text("", 0, 0);
 
 	constructor(
 		private draft: FoldSettingsFile,
@@ -550,16 +589,44 @@ export class FoldSettingsEditor extends Container {
 		// absent, the file is still written and the next start reads it. The screen SAYS
 		// which of the two it is rather than promising the one it cannot deliver.
 		private readonly live: ((settings: FoldSettingsFile) => void) | null = null,
+		private readonly defaultStrategy: FoldStrategy = "stock",
+		private readonly current: () => ReturnType<typeof currentFoldPolicy> = () => undefined,
 	) {
 		super();
 		const theme = this.themeLike;
 		this.addChild(new SettingsBorder((text) => theme.fg("border", text)));
 		this.addChild(new Text(theme.bold(theme.fg("accent", "pi-fold settings")), 0, 0));
-		this.addChild(new Text(theme.fg("muted", live
-			? "Percentages are of the usable window. Every change saves and takes effect at once."
-			: "Percentages are of the usable window. Every change saves now and applies when pi next starts."), 0, 0));
-		if (notice) this.addChild(new Text(theme.fg("error", notice), 0, 0));
-		this.addChild(new Spacer(1));
+		this.addChild(this.heading);
+		const hint = !live ? "Every change saves now and applies when pi next starts."
+			: current()?.strategy === "progressive" ? "Sizes apply at the next folding opportunity. Strategy changes only for new sessions."
+				: "Stock tuning takes effect at once. Strategy and progressive sizes are for new sessions only.";
+		this.addChild(new Text(theme.fg("muted", hint), 0, 0));
+		if (notice) this.error.setText(theme.fg("error", notice));
+		this.addChild(this.error);
+		this.addChild(this.list);
+		this.addChild(new SettingsBorder((text) => theme.fg("border", text)));
+		this.buildList();
+		// Preserve the initial selection and stock keyboard shortcuts.
+		this.settingsList.selectItem("maxTarget");
+	}
+
+	private get view(): FoldSettingsFile {
+		return { ...this.draft, strategy: resolveFoldStrategy(this.draft, this.defaultStrategy) };
+	}
+
+	private updateHeading(): void {
+		const current = this.current();
+		const active = current ? rowDisplayValue(current, "strategy", this.budgetTokens) : "unknown";
+		const sizes = current?.progressive;
+		const detail = sizes ? ` (chunk ${sizes.chunkTokens}, retain ${sizes.retainTokens} tokens)` : "";
+		this.heading.setText(this.themeLike.fg("muted", `Current: ${active}${detail} · New sessions: ${rowDisplayValue(this.view, "strategy", this.budgetTokens)}`));
+	}
+
+	private buildList(): void {
+		this.updateHeading();
+		const theme = this.themeLike;
+		const showSizes = this.current()?.strategy === "progressive" || this.view.strategy === "progressive";
+		this.rows = [STRATEGY_ROW, ...(showSizes ? SIZE_ROWS : STOCK_ROWS), ...PALETTE_ROWS];
 		// SettingsList takes its own theme shape; adapt it off the live theme.
 		const listTheme = {
 			label: (text: string, selected: boolean) => (selected ? theme.fg("accent", text) : text),
@@ -574,28 +641,28 @@ export class FoldSettingsEditor extends Container {
 			hint: () => theme.fg("dim", "←→ adjust · Enter types an exact value · Esc closes"),
 		};
 		this.settingsList = new SettingsList(
-			EDITOR_ROWS.map((row) => ({
+			this.rows.map((row) => ({
 				id: row.id,
 				label: row.label,
 				description: row.description,
-				currentValue: rowDisplayValue(draft, row.id, budgetTokens),
+				currentValue: rowDisplayValue(this.view, row.id, this.budgetTokens),
 				submenu: (_current: string, submenuDone: (displayValue?: string) => void) =>
 					new FoldValueEditor(
-						themeLike,
+						theme,
 						row.label,
 						row.description,
-						rowRawValue(draft, row.id),
+						rowRawValue(this.view, row.id),
 						(raw) => this.applyAndSave(row.id, raw),
 						submenuDone,
 					),
 			})),
-			EDITOR_ROWS.length + 2,
+			this.rows.length + 2,
 			listTheme,
 			() => {},
 			() => this.done(true),
 		);
-		this.addChild(this.settingsList);
-		this.addChild(new SettingsBorder((text) => theme.fg("border", text)));
+		this.list.clear();
+		this.list.addChild(this.settingsList);
 	}
 
 	// One step along the row's allowed lattice, clamped at its ends. The lattice is
@@ -604,6 +671,10 @@ export class FoldSettingsEditor extends Container {
 	private step(id: FoldSettingId, direction: number): void {
 		// A SWITCH HAS NO LATTICE. Either direction moves to the other value, which is
 		// what a person expects of a two-state row sitting among stepped ones.
+		if (id === "strategy") {
+			this.applyAndSave(id, this.view.strategy === "stock" ? "progressive" : "stock");
+			return;
+		}
 		if (id === "preCommitNotice") {
 			this.applyAndSave(id, rowRawValue(this.draft, id) === "true" ? "false" : "true");
 			return;
@@ -627,19 +698,34 @@ export class FoldSettingsEditor extends Container {
 	private applyAndSave(id: FoldSettingId, raw: string): { ok: true; display: string } | { ok: false; error: string } {
 		const result = applyFoldSettingsEdit(this.draft, id, raw);
 		if (!result.ok) return result;
+		// Adding sizes to a marker-pinned session must not opt future sessions in.
+		if (isSize(id) && this.view.strategy === "stock") result.draft.strategy = "stock";
+		try { saveFoldSettingsFile(this.settingsPath, result.draft); }
+		catch (cause: any) {
+			const error = `Not saved: ${cause.message}`;
+			this.error.setText(this.themeLike.fg("error", error));
+			return { ok: false, error };
+		}
 		this.draft = result.draft;
-		saveFoldSettingsFile(this.settingsPath, this.draft);
+		this.error.setText("");
 		// THE FILE FIRST, THE SESSION SECOND. The draft has already been through
 		// resolveThresholds, which is the same validation the runtime applies, so a refusal
 		// here would be a defect rather than a person's mistake; it is caught anyway,
 		// because a settings screen may not take down the session it configures, and the
 		// durable file is already correct for the next start either way.
-		if (this.live) { try { this.live(this.draft); } catch { } }
-		for (const row of EDITOR_ROWS) {
-			const item = (this.settingsList as any).items.find((candidate: any) => candidate.id === row.id);
-			if (item) item.currentValue = rowDisplayValue(this.draft, row.id, this.budgetTokens);
+		if (this.live && id !== "strategy") {
+			try { this.live(this.draft); }
+			catch (cause: any) { this.error.setText(this.themeLike.fg("error", `Saved, not applied: ${cause.message}`)); }
 		}
-		return { ok: true, display: rowDisplayValue(this.draft, id, this.budgetTokens) };
+		const display = rowDisplayValue(this.view, id, this.budgetTokens);
+		if (id === "strategy") {
+			this.buildList();
+			this.settingsList.selectItem(id);
+		} else {
+			this.updateHeading();
+			this.settingsList.updateValue(id, display);
+		}
+		return { ok: true, display };
 	}
 
 	handleInput(data: string): void {
@@ -649,11 +735,11 @@ export class FoldSettingsEditor extends Container {
 			return;
 		}
 		if (matchesKey(data, Key.left)) {
-			this.step(EDITOR_ROWS[this.settingsList.selectedIndex].id, -1);
+			this.step(this.rows[this.settingsList.selectedIndex].id, -1);
 			return;
 		}
 		if (matchesKey(data, Key.right)) {
-			this.step(EDITOR_ROWS[this.settingsList.selectedIndex].id, +1);
+			this.step(this.rows[this.settingsList.selectedIndex].id, +1);
 			return;
 		}
 		if (matchesKey(data, Key.escape)) {
@@ -666,11 +752,11 @@ export class FoldSettingsEditor extends Container {
 
 export function registerFoldSettings(
 	pi: any,
-	options: { settingsPath?: string } = {},
+	options: { settingsPath?: string; defaultStrategy?: FoldStrategy } = {},
 ): void {
 	const settingsPath = options.settingsPath ?? DEFAULT_FOLD_SETTINGS_PATH;
 	pi.registerCommand("fold-settings", {
-		description: "Configure pi-fold: commit band, consolidation, fold size, tool-result clipping, the pre-commit notice, bar colours",
+		description: "Configure pi-fold: new-session strategy, progressive chunk and retention, stock thresholds and bar colours",
 		handler: async (_args: string, ctx: any) => {
 			if (typeof ctx.ui?.custom !== "function") {
 				throw new Error("/fold-settings needs an interactive UI; set thresholds in the settings file instead");
@@ -688,11 +774,14 @@ export function registerFoldSettings(
 			// by the time a person opens this screen both have run. A host with no runtime on
 			// it gets a null, which the screen states plainly.
 			const live = liveSettingsReachable(pi)
-				? (settings: FoldSettingsFile) => { applyLiveSettings(pi, settings, ctx); }
+				? (settings: FoldSettingsFile) => {
+					if (!applyLiveSettings(pi, settings, ctx)) throw new Error("runtime unavailable");
+				}
 				: null;
 			await ctx.ui.custom((_tui: unknown, theme: any, _keybindings: unknown, done: (saved: boolean) => void) =>
 				new FoldSettingsEditor(
 					stored.settings, budgetTokens, settingsPath, theme, done, stored.refusal, live,
+					options.defaultStrategy, live ? () => currentFoldPolicy(pi) : undefined,
 				));
 		},
 	});

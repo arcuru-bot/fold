@@ -636,6 +636,16 @@ export interface CompleteTurn {
   end: number;
 }
 
+export type FoldStrategy = "stock" | "progressive";
+
+// Before strategy was a separate choice, a progressive object opted in.
+export function resolveFoldStrategy(settings: { strategy?: unknown; progressive?: unknown }, fallback: FoldStrategy = "stock"): FoldStrategy {
+  const choice = settings.strategy === undefined
+    ? (settings.progressive === undefined ? fallback : "progressive") : settings.strategy;
+  if (choice !== "stock" && choice !== "progressive") throw new Error("strategy must be stock or progressive");
+  return choice;
+}
+
 export interface ProgressivePolicy {
   chunkTokens: number;
   retainTokens: number;

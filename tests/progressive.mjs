@@ -36,6 +36,7 @@ export function assertDialogue(frame, decisions) {
 
 export function sampleResult(mode, base, n) {
   if (mode === "progressive-dialogue") return base(n);
+  if (mode === "progressive-live") return base(n) + "l".repeat(40_000);
   if (mode === "progressive-held") return base(n) + "h".repeat(n === 1 ? 87_000 : 40_000);
   if (mode === "progressive-pressure") return base(n) + "p".repeat(16_000);
   // Even without cuts, keep the separator fixtures below the pressure fence.
@@ -90,6 +91,40 @@ export async function run({ mode, session, manager, frames, sizes, projection, s
   }
   const assertOpen = (frame, prompt) => assert(frame.some(message => message.role === "user" &&
     messageText(message) === prompt), "active user message disappeared");
+
+  if (mode === "progressive-live") {
+    // Each sample is just over 13k tokens: 24/24 cuts two and keeps two;
+    // 12/36 must instead cut one and keep three, even after reopening.
+    if (!saved) {
+      await collect(4, open);
+      assert.deepEqual(exactPairs(frames.at(-1)).map(p => p.n), [3, 4]);
+      assert.equal(briefCount(frames.at(-1)), 1);
+      const length = frames.at(-1).findLastIndex(isBrief) + 1;
+      const bytes = projection.prefix(frames.length - 1, length);
+      await session.prompt("/fold-settings");
+      await collect(2, resume);
+      assert.deepEqual(exactPairs(frames.at(-2)).map(p => p.n), [3, 4, 5], "cut before 36k could remain raw");
+      assert.equal(projection.prefix(frames.length - 1, length), bytes);
+    } else {
+      await collect(1, resume);
+      assert.equal(projection.prefix(frames.length - 1, saved.length), saved.bytes);
+    }
+    const frame = frames.at(-1);
+    const pairs = exactPairs(frame);
+    assert.deepEqual(pairs.map(p => p.n), [latest - 2, latest - 1, latest]);
+    assert(contentTokens(pairs.flatMap(p => p.messages)) >= 36_000);
+    assert.equal(briefCount(frame), saved ? 3 : 2);
+    const { applied } = projection.captured.at(-1);
+    assert.deepEqual(applied.map(e => e.trigger), ["progressive"]);
+    assert(applied[0].chunk_tokens >= 12_000 && applied[0].chunk_tokens < 24_000);
+    assert(applied[0].retained_tokens >= 36_000);
+    if (!saved) {
+      const length = frame.findLastIndex(isBrief) + 1;
+      writeFileSync("restart.json", JSON.stringify({ file: manager.getSessionFile(), n: latest,
+        length, bytes: projection.prefix(frames.length - 1, length) }));
+    }
+    return { chunk: applied[0].chunk_tokens, retained: applied[0].retained_tokens };
+  }
 
   if (mode === "progressive-held") {
     await collect(1, "Collect the oldest sample.");
@@ -302,6 +337,17 @@ export const editorUi = (manager, mode, foldState) => ({
   setWidget() {},
   notify() {},
   async custom(build) {
+    if (mode === "progressive-live") {
+      const screen = build({}, { fg: (_, text) => text, bold: text => text }, {}, () => {});
+      const render = () => screen.render(120).join("\n");
+      assert.match(render(), /Current: Progressive/);
+      assert.doesNotMatch(render(), /Start folding at/);
+      // Save Stock for new sessions, then change both active sizes.
+      for (const key of ["C", "B", "D", "B", "C"]) screen.handleInput(`\x1b[${key}`);
+      assert.match(render(), /Current: Progressive .*12000.*36000.*New sessions: Stock/);
+      screen.handleInput("\x1b");
+      return;
+    }
     const { actions } = build(undefined, {}, { matches: () => false }, () => {});
     const entries = manager.getBranch();
     if (mode === "progressive-clip") {

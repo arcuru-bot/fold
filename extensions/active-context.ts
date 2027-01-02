@@ -121,6 +121,7 @@ import {
   DEFAULT_CONTEXT_WINDOW,
   assertThresholdsServable,
   resolveThresholds,
+  resolveFoldStrategy,
   resolveProgressive,
   servingBudgetTokens,
   ESTIMATED_BYTES_PER_TOKEN,
@@ -142,6 +143,7 @@ import type {
   ActiveContextState,
   ActiveContextStateWireV2,
   ActiveContextThresholds,
+  FoldStrategy,
   ProgressivePolicy,
   ActiveFold,
   BriefProvenance,
@@ -306,6 +308,8 @@ export function registerActiveContext(pi: any, options: {
   blacklistAutoFoldTools?: ReadonlySet<string>;
   providerInputBudget?: number;
   thresholds?: ActiveContextThresholds;
+  strategy?: FoldStrategy;
+  sessionStrategy?: (ctx: any, next: FoldStrategy) => FoldStrategy;
   progressive?: Partial<ProgressivePolicy>;
   /** THE TOOL-CALL DIET's share point (2026-08-24; default 0.50 since 2026-08-28, Shane,
    *  on the sol-20260826-full2 verdict): tool results in the oldest toolFoldThreshold
@@ -424,8 +428,13 @@ export function registerActiveContext(pi: any, options: {
       commandNames.status === commandNames.fold) {
     throw new Error("Active-context command names must be distinct kebab-case strings");
   }
-  const progressive = resolveProgressive(options.progressive);
-  const progressiveLabel = progressive
+  if (options.sessionStrategy !== undefined && typeof options.sessionStrategy !== "function") {
+    throw new Error("sessionStrategy must be a function returning stock or progressive");
+  }
+  const nextStrategy = resolveFoldStrategy(options);
+  const sizes = resolveProgressive(options.progressive === undefined ? {} : options.progressive);
+  let progressive = nextStrategy === "progressive" ? sizes : undefined;
+  const progressiveLabel = () => progressive
     ? `progressive · chunk ${progressive.chunkTokens} · retain ${progressive.retainTokens}` : undefined;
   let thresholds = resolveThresholds(options.thresholds);
   assertThresholdsServable(thresholds, providerInputBudget ?? servingBudgetTokens(DEFAULT_CONTEXT_WINDOW));
@@ -941,7 +950,7 @@ export function registerActiveContext(pi: any, options: {
       brand: brandNoun,
       share: input.share,
       percent: input.percent,
-      progressiveLabel,
+      progressiveLabel: progressiveLabel(),
       commitShare: input.commitShare,
       aimShare: input.aimShare,
       mapped: false, mass: emptyFoldBarMass(),
@@ -1066,7 +1075,8 @@ export function registerActiveContext(pi: any, options: {
       // at its own site, and "a commit has already been weighed against this count" is
       // exactly what a reader needs. Held is lower case because it is not urgent; DUE
       // keeps its shout because it is the one that is about to cost a rewrite.
-      if (progressiveLabel) parts.push(progressiveLabel);
+      const label = progressiveLabel();
+      if (label) parts.push(label);
       else if (share !== null && !ladder.automaticFailure) {
         const weighed = ladder.bandTopMeasurement !== null &&
           ladder.bandTopMeasurement === measurements.lastProviderMeasurement;
@@ -1112,7 +1122,12 @@ export function registerActiveContext(pi: any, options: {
     const nextPreCommitNotice = resolvedPreCommitNotice(settings?.preCommitNotice);
     const nextNoticeLeadShare = resolveNoticeLeadShare(settings?.noticeLeadShare);
     const nextPalette = resolveFoldBarPalette(settings?.palette);
+    const nextSizes = resolveProgressive(settings?.progressive);
     const changed: string[] = [];
+    if (progressive && nextSizes) {
+      if (progressive.chunkTokens !== nextSizes.chunkTokens) changed.push("chunkTokens");
+      if (progressive.retainTokens !== nextSizes.retainTokens) changed.push("retainTokens");
+    }
     for (const field of ["maxTarget", "minTarget", "consolidateAfter", "minFoldChars"] as const) {
       if (nextThresholds[field] !== thresholds[field]) changed.push(field);
     }
@@ -1128,12 +1143,15 @@ export function registerActiveContext(pi: any, options: {
     preCommitNotice = nextPreCommitNotice;
     noticeLeadShare = nextNoticeLeadShare;
     palette = nextPalette;
+    // Replace the pair; queued cuts still own the policy in their event snapshot.
+    if (progressive && nextSizes) progressive = nextSizes;
     dropDerivationMemo();
     // THE STREAM CARRIES IT, because from here on the session's commits fire at a point
     // no earlier record explains, and an archive reading this run later has no other way
     // to know the band moved under it.
     emit("context.settings", {
       changed,
+      ...(progressive && { progressive: { ...progressive } }),
       max_target: thresholds.maxTarget,
       min_target: thresholds.minTarget,
       consolidate_after: thresholds.consolidateAfter,
@@ -1146,7 +1164,7 @@ export function registerActiveContext(pi: any, options: {
     // The person is standing in the settings screen, so the line they will look at next
     // is the status line. Without this it keeps the old number until a context event.
     if (ctx) { try { updateStatus(ctx); } catch { } }
-  });
+  }, () => progressive);
 
   const budgetWindowFor = (ctx: any): number | null => {
     measurements.descriptorWindow = contextWindowFor(ctx);
@@ -3659,6 +3677,11 @@ export function registerActiveContext(pi: any, options: {
   };
 
   pi.on("session_start", async (event: unknown, ctx: any) => {
+    if (options.sessionStrategy) {
+      const strategy = options.sessionStrategy(ctx, nextStrategy);
+      if (strategy !== "stock" && strategy !== "progressive") throw new Error("sessionStrategy must return stock or progressive");
+      progressive = strategy === "progressive" ? sizes : undefined;
+    }
     await safeLifecycleLoad(ctx, "session-start", ownValue(event, "reason") === "fork");
     recordResolvedCapacity(ctx);
     await armRollbackLane(ctx);

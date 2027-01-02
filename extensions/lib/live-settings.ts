@@ -24,7 +24,7 @@
 // twice through different module caches (jiti in the suite, pi's own loader in the
 // deployment) still agrees on the property.
 
-import type { ActiveContextThresholds } from "./policy.ts";
+import type { ActiveContextThresholds, FoldStrategy, ProgressivePolicy } from "./policy.ts";
 import type { FoldBarPalette } from "./status-widget.ts";
 
 /**
@@ -34,6 +34,9 @@ import type { FoldBarPalette } from "./status-widget.ts";
  * so a value cannot mean one thing at boot and another at an edit.
  */
 export interface LiveFoldSettings {
+	// Strategy is a default for new sessions only, never a live switch.
+	strategy?: FoldStrategy;
+	progressive?: Partial<ProgressivePolicy>;
 	thresholds?: ActiveContextThresholds;
 	toolFoldThreshold?: number;
 	preCommitNotice?: boolean;
@@ -46,11 +49,18 @@ export type LiveSettingsApplier = (settings: LiveFoldSettings, ctx?: unknown) =>
 
 const LIVE_SETTINGS = Symbol.for("pi-fold.live-settings");
 
-export function publishLiveSettings(host: any, apply: LiveSettingsApplier): void {
+export function publishLiveSettings(host: any, apply: LiveSettingsApplier, current?: () => ProgressivePolicy | undefined): void {
 	// A HOST THAT REFUSES THE PROPERTY IS NOT A FAILURE. Nothing about folding depends on
 	// this channel: without it the file is still written and the next start still reads
 	// it, which is the behaviour every build before this one had.
-	try { host[LIVE_SETTINGS] = apply; } catch { }
+	try { host[LIVE_SETTINGS] = Object.assign(apply, { current }); } catch { }
+}
+
+export function currentFoldPolicy(host: any): { strategy: FoldStrategy; progressive?: ProgressivePolicy } | undefined {
+	const current = host?.[LIVE_SETTINGS]?.current;
+	if (!current) return undefined;
+	const policy = current();
+	return policy ? { strategy: "progressive", progressive: { ...policy } } : { strategy: "stock" };
 }
 
 /** Whether an edit saved now would reach a running runtime. The settings screen states
