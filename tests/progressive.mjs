@@ -27,6 +27,8 @@ export const sampleArgs = n => n === 1 ? { n } : { n, pad: '"🪐'.repeat(100 * 
 export function sampleResult(mode, base, n) {
   if (mode === "progressive-held") return base(n) + "h".repeat(n === 1 ? 87_000 : 40_000);
   if (mode === "progressive-pressure") return base(n) + "p".repeat(16_000);
+  // Even without cuts, keep the separator fixtures below the pressure fence.
+  if (mode === "progressive-gap" || mode === "progressive-clip") return base(n) + "s".repeat(13_000);
   // Uneven UTF-8 and JSON escapes make content bytes different from text length.
   return base(n) + '"🪐'.repeat([0, 1500, 8300, 6200, 3000, 5200][(n - 1) % 6]);
 }
@@ -55,7 +57,7 @@ export function probe(manager) {
   };
 }
 
-export async function run({ mode, session, manager, frames, sizes, projection, saved, result, call, text, respond, chapterSources, leaveSibling }) {
+export async function run({ mode, session, manager, frames, sizes, projection, saved, result, call, text, respond, chapterSources, leaveSibling, foldState }) {
   let latest = saved?.n ?? 0;
   const sample = () => call("sample", sampleId(++latest), sampleArgs(latest));
   async function collect(count, prompt) {
@@ -67,7 +69,8 @@ export async function run({ mode, session, manager, frames, sizes, projection, s
   }
   function exactPairs(frame) {
     return frame.flatMap((message, i) => {
-      if (message.role !== "toolResult" || message.toolName !== "sample") return [];
+      if (message.role !== "toolResult" || message.toolName !== "sample" ||
+          !message.toolCallId.startsWith("sample-")) return [];
       const n = number(message.toolCallId);
       assert.deepEqual(message.content, [text(result(n))], `sample ${n}: result changed`);
       assert.deepEqual(frame[i - 1]?.content, [call("sample", sampleId(n), sampleArgs(n))], `sample ${n}: call changed`);
@@ -118,6 +121,77 @@ export async function run({ mode, session, manager, frames, sizes, projection, s
     assert(contentTokens(after) < contentTokens(before) + jsonBytes(spike) / 4, "fence did not reclaim raw work");
     assert(sizes.at(-1) / 4 < applied.at(-1).budget_tokens, "projected request did not fit the serving budget");
     return { pressureCommits: applied.length };
+  }
+
+  if (mode === "progressive-gap" || mode === "progressive-clip") {
+    const gap = mode === "progressive-gap";
+    if (gap) {
+      await collect(1, "Collect one short sample before the interruption.");
+      assert(contentTokens(frames.at(-1)) < chunkTokens, "fixture residue was not short");
+      await session.sendCustomMessage({ customType: "fixture-gap", content: "Inert custom separator", display: false });
+      session.recordBashResult("fixture command (not executed)", {
+        output: "Inert bash separator", exitCode: 0, cancelled: false, truncated: false,
+      });
+    }
+    const start = frames.length;
+    const residue = latest;
+    await collect(0, "Continue after the interruption."); // Give the editor a current Pi context event.
+    const guard = () => gap ? foldState().protected.length : (foldState().pendingMarks?.length ?? 0);
+    await session.prompt("/fold-editor");
+    assert.equal(guard(), 1, "fixture did not hold the separator");
+    const heldSamples = 8;
+    await collect(heldSamples, open);
+    const heldTail = exactPairs(frames.at(-1)).filter(pair => pair.n > residue).flatMap(pair => pair.messages);
+    assert(contentTokens(heldTail) >= chunkTokens + retainTokens, "not enough work beyond the held separator");
+    assert.equal(projection.commits().length, 0, "skipped a pin or claim on the separator");
+    await session.prompt("/fold-editor");
+    assert.equal(guard(), 0, "fixture did not release the separator");
+    const next = frames.length;
+    await collect(17 - heldSamples, resume);
+
+    const first = frames[start];
+    const seam = first.findIndex(message => gap ? messageText(message)?.includes("Inert bash separator")
+      : message.toolCallId === "clip-peer");
+    assert(seam >= 0, "separator absent from provider frame");
+    if (gap) {
+      assert(first.some(message => messageText(message)?.includes("Inert custom separator")));
+    } else {
+      const clipped = first.find(message => message.toolCallId === "clip-first");
+      assert(clipped && messageText(clipped).includes("more chars clipped"), "historical batch was not clipped on the wire");
+      assert.deepEqual(first[seam].content, [text(result(1))], "untouched batch peer changed");
+    }
+    let length = seam + 1;
+    let prefix = projection.prefix(start, length);
+    let previousNewestFolded = residue;
+    const cutSizes = [];
+    for (let i = start; i < frames.length; i++) {
+      const frame = frames[i];
+      assert(projection.prefix(i, length) === prefix, `frame ${i}: changed separator or earlier brief`);
+      const pairs = exactPairs(frame).filter(pair => pair.n > residue);
+      const last = i < next ? residue + Math.max(0, i - start - 1) : residue + heldSamples + i - next;
+      const through = last - pairs.length;
+      assert.deepEqual(pairs.map(pair => pair.n), pairs.map((_, j) => through + j + 1),
+        "newest work is not a contiguous exact suffix");
+      const { applied } = projection.captured[i];
+      if (!applied.length) {
+        assert.equal(through, previousNewestFolded, "work vanished without a commit");
+        continue;
+      }
+      assert.deepEqual(applied.map(event => event.trigger), ["progressive"]);
+      assert(through > previousNewestFolded, "cut did not advance within the post-separator work");
+      const tail = contentTokens(pairs.flatMap(pair => pair.messages));
+      assert(tail >= retainTokens, `frame ${i}: retained only ${tail} tokens beyond the separator`);
+      const nextLength = frame.findLastIndex(isBrief) + 1;
+      assert(nextLength > length && briefCount(frame) === cutSizes.length + 1, "expected one appended brief");
+      length = nextLength;
+      prefix = projection.prefix(i, length);
+      previousNewestFolded = through;
+      cutSizes.push({ frame: i + 1, inputBytes: sizes[i], rawTokens: tail });
+    }
+    assert(Math.max(...sizes) / 4 < 0.8 * windowSize(mode), "resumption needed pressure");
+    assert(cutSizes.length >= 3, `only ${cutSizes.length} routine cuts after the ${gap ? "inert gap" : "clipped batch"}`);
+    assert.equal(projection.commits().length, cutSizes.length);
+    return { cutSizes };
   }
 
   await collect(saved ? 12 : 57, saved ? resume : open);
@@ -191,15 +265,26 @@ export async function run({ mode, session, manager, frames, sizes, projection, s
   return { cuts: cutSizes.length, minTail, cutSizes, checkpoint, newest: latest };
 }
 
-// Drive only the editor's pin action, with the real command/persistence path
-// and no TUI or source instrumentation.
-export const pinUi = manager => ({
+// Use the real editor command/persistence path without a TUI.
+export const editorUi = (manager, mode, foldState) => ({
   setWidget() {},
   notify() {},
   async custom(build) {
-    const target = manager.getBranch().find(e => e.message?.toolCallId === "sample-1");
-    assert(target, "no oldest result to pin");
-    const view = build(undefined, {}, { matches: () => false }, () => {});
-    await view.actions.onTogglePin(target.id);
+    const { actions } = build(undefined, {}, { matches: () => false }, () => {});
+    const entries = manager.getBranch();
+    if (mode === "progressive-clip") {
+      const mark = foldState().pendingMarks?.[0];
+      if (mark) await actions.onWithdrawMark(mark.id);
+      else {
+        const assistant = entries.find(e => e.message?.content?.[0]?.id === "clip-first");
+        const peer = entries.find(e => e.message?.toolCallId === "clip-peer");
+        await actions.onStageMark(assistant.id, peer.id);
+      }
+    } else {
+      const target = entries.find(e => mode === "progressive-gap"
+        ? e.message?.role === "bashExecution" : e.message?.toolCallId === "sample-1");
+      assert(target, "no separator or oldest result to pin");
+      await actions.onTogglePin(target.id);
+    }
   },
 });

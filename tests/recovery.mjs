@@ -38,6 +38,7 @@ const text = value => ({ type: "text", text: value });
 const saved = phase === "recover" ? JSON.parse(readFileSync("restart.json")) : null;
 const manager = saved ? sdk.SessionManager.open(saved.file, cwd) : sdk.SessionManager.create(cwd, cwd);
 const projection = progressive?.probe(manager);
+const foldState = () => context.materializeActiveContextState(manager.getBranch(), manager.getSessionId());
 const cuts = () => manager.getBranch().filter(e => e.customType === "pi-fold-context-event" &&
   e.data.kind === "context.commit" && e.data.deferred === false);
 
@@ -71,7 +72,7 @@ const sizes = [];
 const cutFrames = [];
 let reply;
 function assistant(block) {
-  const input = Math.ceil(sizes.at(-1) / 4);
+  const input = Math.ceil((sizes.at(-1) ?? 0) / 4);
   return {
     role: "assistant", content: [block], stopReason: block.type === "toolCall" ? "toolUse" : "stop",
     provider: model.provider, model: model.id, api: model.api, timestamp: Date.now(),
@@ -93,6 +94,24 @@ modelRuntime.streamSimple = (_, wire) => {
   });
   return stream;
 };
+if (mode === "progressive-clip") {
+  // Seed the same on-branch state a previous clipping epoch could leave.
+  const { makeStateCheckpoint } = await jiti.import("./extensions/lib/persistence.ts");
+  const { ACTIVE_CONTEXT_STATE_ENTRY } = await jiti.import("./extensions/lib/policy.ts");
+  manager.appendMessage({ role: "user", content: "Historical clipped batch.", timestamp: Date.now() });
+  const blocks = [call("sample", "clip-first", { n: 2 }), call("sample", "clip-peer", { n: 1 })];
+  manager.appendMessage({ ...assistant(blocks[0]), content: blocks });
+  const entryId = manager.appendMessage({ role: "toolResult", toolName: "sample", toolCallId: "clip-first",
+    content: [text(result(2))], isError: false, timestamp: Date.now() });
+  manager.appendMessage({ role: "toolResult", toolName: "sample", toolCallId: "clip-peer",
+    content: [text(result(1))], isError: false, timestamp: Date.now() });
+  manager.appendMessage(assistant(text("Historical batch completed.")));
+  const sessionId = manager.getSessionId();
+  const state = context.parseActiveContextState({ ...context.emptyActiveContextState(sessionId), revision: 1,
+    clips: [{ callId: "clip-first", entryId }] }, sessionId);
+  manager.appendCustomEntry(ACTIVE_CONTEXT_STATE_ENTRY, makeStateCheckpoint(state));
+  assert.deepEqual(foldState().clips, state.clips);
+}
 const { session } = await sdk.createAgentSession({ cwd, agentDir: cwd, modelRuntime, model,
   thinkingLevel: "off", sessionManager: manager, settingsManager, resourceLoader, tools: raw ? ["sample"] : ["sample", toolName] });
 const errors = [];
@@ -250,13 +269,12 @@ async function recover(start = 0, newest = saved.n) {
 
 async function runProgressive() {
   const { checkpoint, newest, ...report } = await progressive.run({
-    mode, session, manager, frames, sizes, projection, saved, result, call, text, leaveSibling,
+    mode, session, manager, frames, sizes, projection, saved, result, call, text, leaveSibling, foldState,
     respond(fn) { reply = fn; },
     chapterSources() {
       const entries = manager.getBranch();
       const byId = new Map(entries.map(entry => [entry.id, entry.message]));
-      const state = context.materializeActiveContextState(entries, manager.getSessionId());
-      assert(state, "routine cuts did not persist fold state");
+      const state = foldState();
       return new Map(state.folds.filter(fold => fold.kind === "chapter" && !fold.parentId)
         .map(fold => [fold.id, context.flattenFoldRefs(fold, state).map(ref => byId.get(ref.entryId))]));
     },
@@ -272,7 +290,8 @@ async function runProgressive() {
 
 try {
   await session.bindExtensions({ onError: error => errors.push(error),
-    ...(mode === "progressive-held" ? { uiContext: progressive.pinUi(manager) } : {}) });
+    ...(["progressive-held", "progressive-gap", "progressive-clip"].includes(mode)
+      ? { uiContext: progressive.editorUi(manager, mode, foldState) } : {}) });
   assert.equal(session.getActiveToolNames().includes(toolName), !raw, toolName);
   assert(!session.getActiveToolNames().includes(legacy ? "fold" : "pi_fold_context"));
   const report = comparison ? await comparison.measure({ session, manager, frames, sizes, fact, decisions, result, call, text, tool,

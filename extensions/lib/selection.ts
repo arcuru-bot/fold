@@ -590,7 +590,7 @@ export function* progressiveChunks(snapshot: ActiveContextSnapshot, state: Activ
   const clips = new Set(state.clips?.map((clip) => clip.callId));
   const clipped = (message: unknown) => {
     const id = ownValue(message, "toolCallId");
-    return typeof id === "string" && clips.has(id);
+    return messageRole(message) === "toolResult" && typeof id === "string" && clips.has(id);
   };
   let boundary = snapshot.messages.length;
   let retained = 0;
@@ -608,27 +608,35 @@ export function* progressiveChunks(snapshot: ActiveContextSnapshot, state: Activ
 
   const pins = explicitProtectedKeys(state);
   const claims = pendingMarkClaims(state);
+  const held = (ref: EvidenceRef) => {
+    const key = objectRefKey(ref);
+    return pins.has(key) || claims.refKeys.has(key);
+  };
   const limit = Math.min(boundary, staleSpanMatureEnd(snapshot.messages));
   let start = frontier;
-  if (!start && messageRole(snapshot.messages[0]) === "compactionSummary") start++;
-  let cursor = start;
+  let cursor = frontier;
   let chunk = 0;
   for (const unit of units) {
-    if (unit.end <= start) continue;
-    if (unit.start !== cursor || unit.end > limit || unit.end - start > MAX_ACTIVE_FOLD_PARTS) break;
-    // A live user prompt cannot join either chapter. Leave any sub-chunk
-    // residue before it intact, never crossing a pin (including on the prompt).
-    const anchor = snapshot.mapped[cursor].ref;
-    if (cursor === snapshot.freshBoundary && anchor?.role === "user" && snapshot.protectedIndices.has(cursor)) {
-      if (pins.has(objectRefKey(anchor)) || claims.refKeys.has(objectRefKey(anchor))) return;
-      start = cursor = unit.end;
+    if (unit.start < cursor || unit.end > limit) break;
+    if (unit.start > cursor) {
+      // Pi leaves trailing custom/bash entries outside chapter units. Cross
+      // only these known separators (and the leading native compaction), not
+      // an unmapped entry or a gap left by an unmatched tool call/result.
+      for (; cursor < unit.start; cursor++) {
+        const { ref } = snapshot.mapped[cursor];
+        if (!ref || held(ref) || (ref.role !== "custom" && ref.role !== "bashExecution" &&
+            !(cursor === 0 && ref.role === "compactionSummary"))) return;
+      }
+      start = cursor;
       chunk = 0;
-      continue;
     }
+    const livePrompt = cursor === snapshot.freshBoundary && unit.end === cursor + 1 &&
+      snapshot.mapped[cursor].ref?.role === "user";
+    let hasClip = false;
     for (; cursor < unit.end; cursor++) {
       const { message, ref } = snapshot.mapped[cursor];
-      if (!ref || snapshot.protectedIndices.has(cursor) || pins.has(objectRefKey(ref)) ||
-          claims.refKeys.has(objectRefKey(ref)) || clipped(message)) return;
+      if (!ref || held(ref) || (snapshot.protectedIndices.has(cursor) && !livePrompt)) return;
+      hasClip ||= clipped(message);
       if (ref.role !== "assistant") continue;
       for (const part of denseOwnArrayValues(ownValue(message, "content")) ?? []) {
         if (ownValue(part, "type") === "toolCall" && !isAutoFoldableToolCall(
@@ -636,6 +644,14 @@ export function* progressiveChunks(snapshot: ActiveContextSnapshot, state: Activ
           snapshot.blacklistAutoFoldTools, snapshot.readOnlyContextActions)) return;
       }
     }
+    // The live prompt and an already clipped batch must stay in place. Keep
+    // the whole unit and any residue before it in the future published prefix.
+    if (livePrompt || hasClip) {
+      start = cursor;
+      chunk = 0;
+      continue;
+    }
+    if (cursor - start > MAX_ACTIVE_FOLD_PARTS) break;
     chunk += rawWorkBytes(snapshot, unit);
     if (chunk < policy.chunkTokens * ESTIMATED_BYTES_PER_TOKEN) continue;
     const candidate = manualFoldCandidate(snapshot, state, [entryIdAt(snapshot, start), entryIdAt(snapshot, cursor - 1)]);
