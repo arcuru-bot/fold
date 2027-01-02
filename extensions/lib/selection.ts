@@ -580,6 +580,10 @@ function rawWorkBytes(snapshot: ActiveContextSnapshot, unit: ChapterUnit): numbe
   return size;
 }
 
+const historyHeading = "Past dialogue and work, oldest first. Later user corrections take precedence.\n";
+const omissions = (count: number) => count ? `\n${count} notes or tool heads omitted.` : "";
+const userLine = (message: unknown) => `User: ${JSON.stringify(contentText(message))}`;
+
 export function* progressiveChunks(snapshot: ActiveContextSnapshot, state: ActiveContextState) {
   const policy = snapshot.progressive;
   if (!policy) return;
@@ -616,6 +620,8 @@ export function* progressiveChunks(snapshot: ActiveContextSnapshot, state: Activ
   let start = frontier;
   let cursor = frontier;
   let chunk = 0;
+  const userBudget = snapshot.policy.maxBriefChars - historyHeading.length - omissions(MAX_ACTIVE_FOLD_PARTS).length;
+  let userChars = 0;
   for (const unit of units) {
     if (unit.start < cursor || unit.end > limit) break;
     if (unit.start > cursor) {
@@ -629,14 +635,17 @@ export function* progressiveChunks(snapshot: ActiveContextSnapshot, state: Activ
       }
       start = cursor;
       chunk = 0;
+      userChars = 0;
     }
     const livePrompt = cursor === snapshot.freshBoundary && unit.end === cursor + 1 &&
       snapshot.mapped[cursor].ref?.role === "user";
     let hasClip = false;
+    let unitUserChars = 0;
     for (; cursor < unit.end; cursor++) {
       const { message, ref } = snapshot.mapped[cursor];
       if (!ref || held(ref) || (snapshot.protectedIndices.has(cursor) && !livePrompt)) return;
       hasClip ||= clipped(message);
+      if (ref.role === "user") unitUserChars += userLine(message).length + 1;
       if (ref.role !== "assistant") continue;
       for (const part of denseOwnArrayValues(ownValue(message, "content")) ?? []) {
         if (ownValue(part, "type") === "toolCall" && !isAutoFoldableToolCall(
@@ -644,20 +653,24 @@ export function* progressiveChunks(snapshot: ActiveContextSnapshot, state: Activ
           snapshot.blacklistAutoFoldTools, snapshot.readOnlyContextActions)) return;
       }
     }
-    // The live prompt and an already clipped batch must stay in place. Keep
-    // the whole unit and any residue before it in the future published prefix.
-    if (livePrompt || hasClip) {
+    // Never truncate a user turn to fit the brief. As for a live prompt or
+    // clipped batch, keep the unit and preceding residue raw in the prefix.
+    if (livePrompt || hasClip || userChars + unitUserChars > userBudget) {
       start = cursor;
       chunk = 0;
+      userChars = 0;
       continue;
     }
     if (cursor - start > MAX_ACTIVE_FOLD_PARTS) break;
+    userChars += unitUserChars;
     chunk += rawWorkBytes(snapshot, unit);
     if (chunk < policy.chunkTokens * ESTIMATED_BYTES_PER_TOKEN) continue;
     const candidate = manualFoldCandidate(snapshot, state, [entryIdAt(snapshot, start), entryIdAt(snapshot, cursor - 1)]);
     // For tiny C the first whole chunk can cost more than its source. Only
     // then try the next closed boundary, still strictly outside the reserve.
-    yield { candidate, chunk, retained };
+    const brief = userChars ? deterministicChapterBrief(candidate.sourceRefs,
+      snapshot.messages.slice(start, cursor), snapshot.toolName, true) : undefined;
+    yield { candidate, chunk, retained, brief };
   }
 }
 
@@ -1199,6 +1212,7 @@ export function deterministicChapterBrief(
   refs: EvidenceRef[],
   messages: unknown[],
   toolName = DEFAULT_ACTIVE_CONTEXT_TOOL_NAME,
+  preserveDialogue = false,
 ): string {
   if (refs.length !== messages.length || !refs.length) {
     throw new Error("Deterministic chapter brief requires aligned exact evidence");
@@ -1216,11 +1230,16 @@ export function deterministicChapterBrief(
   // continues.
   const callNames = new Map<string, string>();
   const pieces: string[] = [];
+  const notes: number[] = [];
+  const tools: number[] = [];
   for (const message of messages) {
     const role = messageRole(message);
     if (role === "user") {
-      const ask = contentText(message);
-      if (ask.trim()) pieces.push(`User asked: ${oneLine(ask, 120)}`);
+      if (preserveDialogue) pieces.push(userLine(message));
+      else {
+        const ask = contentText(message);
+        if (ask.trim()) pieces.push(`User asked: ${oneLine(ask, 120)}`);
+      }
     } else if (role === "assistant") {
       for (const part of denseOwnArrayValues(ownValue(message, "content")) ?? []) {
         if (ownValue(part, "type") !== "toolCall") continue;
@@ -1236,15 +1255,33 @@ export function deterministicChapterBrief(
         callNames.set(id, `${name}(${oneLine(args, 80)})`);
       }
       const note = assistantNoteText(message);
-      if (note) pieces.push(`Noted: ${boundedSubject(note, CHAPTER_NOTE_CHARS)}`);
+      if (note) {
+        if (preserveDialogue) notes.push(pieces.length);
+        const excerpt = boundedSubject(note, CHAPTER_NOTE_CHARS);
+        pieces.push(preserveDialogue ? `Assistant: ${JSON.stringify(excerpt)}` : `Noted: ${excerpt}`);
+      }
     } else if (role === "toolResult") {
       const id = ownValue(message, "toolCallId");
       const name = ownValue(message, "toolName");
       const head = (typeof id === "string" ? callNames.get(id) : undefined) ??
         (typeof name === "string" && name ? `${name}(...)` : "tool(...)");
       const errored = ownValue(message, "isError") === true ? " [errored]" : "";
+      if (preserveDialogue) tools.push(pieces.length);
       pieces.push(`${head}${errored} \u2192 "${oneLine(contentText(message), 90)}"`);
     }
+  }
+  if (preserveDialogue) {
+    // Drop tool heads before assistant notes, never user lines. Leave the
+    // surviving pieces in transcript order, including a question before a refusal.
+    let size = pieces.reduce((n, piece) => n + piece.length + 1, historyHeading.length - 1);
+    let omitted = 0;
+    for (const index of [...tools, ...notes]) {
+      if (size + omissions(omitted).length <= ACTIVE_CONTEXT_POLICY.maxBriefChars) break;
+      size -= pieces[index].length + 1;
+      pieces[index] = "";
+      omitted++;
+    }
+    return historyHeading + pieces.filter(Boolean).join("\n") + omissions(omitted);
   }
   const separator = " \u00b7 ";
   const compose = (kept: number): string => {

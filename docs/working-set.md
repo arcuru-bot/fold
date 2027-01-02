@@ -54,3 +54,16 @@ The gap between total input and raw pairs grew from 4,538 to 6,244 at the first 
 **Unreclaimable pressure.** In the 17-sample loop the test invoked the existing protection path for the first 16 results before routine activation. Settings and working both deferred (`below-reclaim-floor`); stock never triggered. All 51,512 raw work units remained. The last pair alone could not cover even 2% of budget. No pin was bypassed.
 
 **Recovery versus synthesis.** The first latch value disappeared at the first cut and remained absent at workload end in every cut arm. In all 12 Fold runs `umbriel` found one result, the excerpt omitted the latch, and three `peek` pages reconstructed all 12,036 original UTF-16 units. The generic query `observation` found nothing. These five scripted reads cost another ten frames per Fold run (separately reported `diagnosticInput`). They don't show that a model would know the keyword, page far enough, or retain the answer across ephemeral reads. In both multi-request fixtures the final Fold input contained “Release to blue.” but neither “Correction: release to green instead.” nor “No.” verbatim. Raw at 43 retained all three. A literal synthesis could therefore select the superseded target or miss a refusal; missing exact strings are not proof of a model error. Gate 197 separately checks chronological retrieval after restart.
+
+## Progressive folding: instruction visibility
+
+Run `FOLD_SDK_MODULES="$fixture/node_modules" node tests/working-set.mjs progressive` for just the two multi-request workloads at C = R = 24k. Unlike the stock arms above, the original progressive policy already kept all three user messages in these short exchanges. But with five intervening requests and longer assistant notes, its 2,000-character brief ran out of room before the correction. Gate 197 now tests that case through four cuts and four more after restart. It checks the original request, correction, assistant question and refusal in order on the wire before any lookup. An oversized user turn stays raw while cuts continue beyond it.
+
+| Requests | Progressive | Cuts | Peak | Cumulative | Repeated | Minimum raw pairs at a cut |
+|---|---|---:|---:|---:|---:|---:|
+| 43 | Before | 4 | 51,072 | 2,912,780 | 91,860 | 8 |
+| 43 | User text reserved | 4 | 51,135 | 2,915,321 | 91,863 | 8 |
+| 96 | Before | 11 | 54,114 | 7,343,182 | 252,619 | 8 |
+| 96 | User text reserved | 11 | 54,315 | 7,361,043 | 252,622 | 8 |
+
+Both workloads still recovered the first result exactly in three pages. The repeated-input estimate barely changed, but it was higher than in the earlier settings and working arms because each cut kept eight raw pairs. These fixtures measure visibility and input size, not whether a model will follow the correction.

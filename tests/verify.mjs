@@ -21389,14 +21389,14 @@ async function gateRepeatedCutRecovery() {
     }
     const { settings } = await import("./progressive.mjs");
     await cp(join(projectRoot, "tests/progressive.mjs"), join(root, "progressive.mjs"));
-    const modes = ["progressive-clip", "progressive-gap", "progressive",
+    const modes = ["progressive-dialogue", "progressive-clip", "progressive-gap", "progressive",
       "progressive-held", "progressive-pressure"];
     for (const mode of modes) {
       const cwd = await mkdtemp(join(root, mode));
       const dir = join(cwd, ".config/pi-fold");
       await mkdir(dir, { recursive: true });
       await writeFile(join(dir, "settings.json"), JSON.stringify(settings(mode)));
-      for (const phase of mode === "progressive" ? ["record", "recover"] : ["record"]) {
+      for (const phase of mode === "progressive" || mode === "progressive-dialogue" ? ["record", "recover"] : ["record"]) {
         runChild(cwd, mode, phase, "extensions", 30_000);
       }
     }

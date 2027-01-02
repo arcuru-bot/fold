@@ -3581,9 +3581,9 @@ export function registerActiveContext(pi: any, options: {
     queueAutomatic(snapshot, measurements.latestRatio ?? 0, ctx, "progressive", async () => {
       const state = persistence.state!;
       if (state.folds.length >= MAX_ACTIVE_FOLD_RECORDS) return null;
-      for (const { candidate, chunk, retained } of progressiveChunks(snapshot, state)) {
+      for (const { candidate, chunk, retained, brief } of progressiveChunks(snapshot, state)) {
         const { nextState, preparedFold } = await prepareAndCommitExplicit({
-          snapshot, candidate, state, ctx, origin: "progressive",
+          snapshot, candidate, state, ctx, origin: "progressive", brief, briefProvenance: "deterministic",
         });
         // Prove progress on the rendered projection, including the new brief, before
         // publishing. No closing consolidation, tool clips or target-based top-up.
