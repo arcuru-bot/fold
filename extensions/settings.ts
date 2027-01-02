@@ -27,6 +27,8 @@ import {
 	servingBudgetTokens,
 	ThresholdPolicyError,
 	type ActiveContextThresholds,
+	resolveProgressive,
+	type ProgressivePolicy,
 } from "./lib/policy.ts";
 import { applyLiveSettings, liveSettingsReachable } from "./lib/live-settings.ts";
 import {
@@ -46,6 +48,7 @@ export const DEFAULT_FOLD_SETTINGS_PATH = join(
 
 export interface FoldSettingsFile {
 	thresholds?: ActiveContextThresholds;
+	progressive?: Partial<ProgressivePolicy>;
 	// TWO INDEPENDENT SCALARS, NOT A SECOND WHOLE-OBJECT (2026-08-28). The thresholds
 	// object is stored whole because its fields carry cross-field invariants and a partial
 	// one would silently mean whatever the defaults are at read time. These two answer to
@@ -241,14 +244,18 @@ export function readFoldSettingsFile(path: string = DEFAULT_FOLD_SETTINGS_PATH):
 		dropped = true;
 	}
 	for (const key of Object.keys(parsed)) {
-		if (key === "thresholds" || key === "palette" || (SCALAR_FIELDS as readonly string[]).includes(key)) continue;
+		if (key === "thresholds" || key === "palette" || key === "progressive" || (SCALAR_FIELDS as readonly string[]).includes(key)) continue;
 		if (RETIRED_FILE_KEYS.includes(key)) { delete parsed[key]; dropped = true; continue; }
 		return refused(`fold settings file has no ${key} field: the surface is ` +
-			`thresholds, ${SCALAR_FIELDS.join(", ")}, palette`);
+			`thresholds, ${SCALAR_FIELDS.join(", ")}, palette, progressive`);
 	}
 	// The two scalars are validated the same way the editor validates them, through the
 	// one path, so a hand-edited file cannot hold a value the screen would refuse.
 	const scalars: FoldSettingsFile = {};
+	if (parsed.progressive !== undefined) {
+		try { scalars.progressive = resolveProgressive(parsed.progressive); }
+		catch (error: any) { return refused(`fold settings progressive is invalid: ${error?.message ?? error}`); }
+	}
 	for (const field of SCALAR_FIELDS) {
 		if (parsed[field] === undefined) continue;
 		const value = parsed[field];
@@ -304,6 +311,7 @@ export function loadFoldSettingsFile(path: string = DEFAULT_FOLD_SETTINGS_PATH):
 export function saveFoldSettingsFile(path: string, settings: FoldSettingsFile): void {
 	const clean: FoldSettingsFile = {};
 	if (settings.thresholds !== undefined) clean.thresholds = settings.thresholds;
+	if (settings.progressive !== undefined) clean.progressive = resolveProgressive(settings.progressive);
 	// Written only when SET. An absent scalar means the package default, and writing the
 	// default out would pin today's value into a file that should follow the package.
 	if (settings.toolFoldThreshold !== undefined) clean.toolFoldThreshold = settings.toolFoldThreshold;

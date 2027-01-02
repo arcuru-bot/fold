@@ -518,6 +518,7 @@ export function mapActiveContext(input: {
   contextWindow?: number;
   netBudget?: boolean;
   thresholds?: ActiveContextThresholds;
+  progressive?: ActiveContextSnapshot["progressive"];
 }): ActiveContextSnapshot {
   const policy = Object.freeze({ ...ACTIVE_CONTEXT_POLICY, ...(input.policy ?? {}) }) as typeof ACTIVE_CONTEXT_POLICY;
   const projectEntry = input.projectEntry ?? sessionEntryMessages;
@@ -580,6 +581,7 @@ export function mapActiveContext(input: {
     completeTurns: turns,
     freshBoundary: boundary,
     thresholds,
+    ...(input.progressive && { progressive: input.progressive }),
     budgetTokens,
     protectedIndices,
     policy,

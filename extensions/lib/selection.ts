@@ -14,6 +14,8 @@ import {
 } from "./canonical.ts";
 import {
   exactMapped,
+  explicitProtectedKeys,
+  imageMass,
   foldInterval,
   orderedRoots,
   refsInOrder,
@@ -21,6 +23,7 @@ import {
   visibleCollapsedRoots,
 } from "./measurement.ts";
 import {
+  MAX_ACTIVE_FOLD_PARTS,
   directFoldOwners,
   flattenFoldRefs,
   foldBrief,
@@ -29,6 +32,8 @@ import {
 import {
   ACTIVE_CONTEXT_POLICY,
   DEFAULT_ACTIVE_CONTEXT_TOOL_NAME,
+  ESTIMATED_BYTES_PER_TOKEN,
+  IMAGE_ESTIMATED_TOKENS,
   briefToolName,
   isContextTool,
 } from "./policy.ts";
@@ -44,6 +49,8 @@ import type {
 } from "./policy.ts";
 import {
   chapterSegments,
+  isAutoFoldableToolCall,
+  staleSpanMatureEnd,
   scanTurnToolBatches,
   structurallyClosedChapterUnits,
   deadAssistant,
@@ -555,6 +562,103 @@ export function candidateSourceRefs(parts: FoldPart[], state: ActiveContextState
 export function chapterUnits(snapshot: ActiveContextSnapshot): ChapterUnit[] {
   return chapterSegments(snapshot.messages)
     .flatMap((segment) => structurallyClosedChapterUnits(snapshot.messages, segment));
+}
+
+// Count only work content, never telemetry, schemas, compact history or recall payloads.
+function rawWorkBytes(snapshot: ActiveContextSnapshot, unit: ChapterUnit): number {
+  let size = 0;
+  for (let i = unit.start; i < unit.end; i++) {
+    const message = snapshot.messages[i];
+    const role = messageRole(message);
+    if (role !== "user" && role !== "assistant" && role !== "toolResult") continue;
+    if (isContextTool(ownValue(message, "toolName"), snapshot.toolName)) continue;
+    const content = ownValue(message, "content");
+    if (content === undefined) continue;
+    const { base64Chars, images } = imageMass([message]);
+    size += bytes(content) - base64Chars + images * IMAGE_ESTIMATED_TOKENS * ESTIMATED_BYTES_PER_TOKEN;
+  }
+  return size;
+}
+
+export function* progressiveChunks(snapshot: ActiveContextSnapshot, state: ActiveContextState) {
+  const policy = snapshot.progressive;
+  if (!policy) return;
+  // All earlier positions, including raw gaps left by a manual or emergency cut,
+  // belong to the published prefix. Never backfill a gap on a later request.
+  const frontier = (orderedRoots(state, snapshot).at(-1)?.end ?? -1) + 1;
+  const units = chapterUnits(snapshot).filter((unit) => unit.start >= frontier);
+  const clips = new Set(state.clips?.map((clip) => clip.callId));
+  const clipped = (message: unknown) => {
+    const id = ownValue(message, "toolCallId");
+    return messageRole(message) === "toolResult" && typeof id === "string" && clips.has(id);
+  };
+  let boundary = snapshot.messages.length;
+  let retained = 0;
+  for (let i = units.length - 1; i >= 0 && retained < policy.retainTokens * ESTIMATED_BYTES_PER_TOKEN; i--) {
+    const unit = units[i];
+    if (unit.end !== boundary) return;
+    for (let j = unit.start; j < unit.end; j++) {
+      const { message, ref } = snapshot.mapped[j];
+      if (!ref || clipped(message)) return;
+    }
+    retained += rawWorkBytes(snapshot, unit);
+    boundary = unit.start;
+  }
+  if (retained < policy.retainTokens * ESTIMATED_BYTES_PER_TOKEN) return;
+
+  const pins = explicitProtectedKeys(state);
+  const claims = pendingMarkClaims(state);
+  const held = (ref: EvidenceRef) => {
+    const key = objectRefKey(ref);
+    return pins.has(key) || claims.refKeys.has(key);
+  };
+  const limit = Math.min(boundary, staleSpanMatureEnd(snapshot.messages));
+  let start = frontier;
+  let cursor = frontier;
+  let chunk = 0;
+  for (const unit of units) {
+    if (unit.start < cursor || unit.end > limit) break;
+    if (unit.start > cursor) {
+      // Pi leaves trailing custom/bash entries outside chapter units. Cross
+      // only these known separators (and the leading native compaction), not
+      // an unmapped entry or a gap left by an unmatched tool call/result.
+      for (; cursor < unit.start; cursor++) {
+        const { ref } = snapshot.mapped[cursor];
+        if (!ref || held(ref) || (ref.role !== "custom" && ref.role !== "bashExecution" &&
+            !(cursor === 0 && ref.role === "compactionSummary"))) return;
+      }
+      start = cursor;
+      chunk = 0;
+    }
+    const livePrompt = cursor === snapshot.freshBoundary && unit.end === cursor + 1 &&
+      snapshot.mapped[cursor].ref?.role === "user";
+    let hasClip = false;
+    for (; cursor < unit.end; cursor++) {
+      const { message, ref } = snapshot.mapped[cursor];
+      if (!ref || held(ref) || (snapshot.protectedIndices.has(cursor) && !livePrompt)) return;
+      hasClip ||= clipped(message);
+      if (ref.role !== "assistant") continue;
+      for (const part of denseOwnArrayValues(ownValue(message, "content")) ?? []) {
+        if (ownValue(part, "type") === "toolCall" && !isAutoFoldableToolCall(
+          String(ownValue(part, "name")), ownValue(part, "arguments"), snapshot.toolName,
+          snapshot.blacklistAutoFoldTools, snapshot.readOnlyContextActions)) return;
+      }
+    }
+    // The live prompt and an already clipped batch must stay in place. Keep
+    // the whole unit and any residue before it in the future published prefix.
+    if (livePrompt || hasClip) {
+      start = cursor;
+      chunk = 0;
+      continue;
+    }
+    if (cursor - start > MAX_ACTIVE_FOLD_PARTS) break;
+    chunk += rawWorkBytes(snapshot, unit);
+    if (chunk < policy.chunkTokens * ESTIMATED_BYTES_PER_TOKEN) continue;
+    const candidate = manualFoldCandidate(snapshot, state, [entryIdAt(snapshot, start), entryIdAt(snapshot, cursor - 1)]);
+    // For tiny C the first whole chunk can cost more than its source. Only
+    // then try the next closed boundary, still strictly outside the reserve.
+    yield { candidate, chunk, retained };
+  }
 }
 
 export function unpinnedStaleFolds(

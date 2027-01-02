@@ -256,6 +256,7 @@ export interface FoldBarModel {
   share: number | null;
   /** Pi's original percent avoids round-trip drift when flooring the usage label. */
   percent?: number | null;
+  progressiveLabel?: string;
   commitShare: number;
   aimShare: number;
   /** Estimated visible mass, counted exactly once, in the category order above. */
@@ -341,6 +342,7 @@ export function foldBarCells(model: FoldBarModel, width = FOLD_BAR_WIDTH): Array
  *  the band is the run of cells from one mark to the other inclusive. When both land on
  *  one column the commit wins, since it is the one the label also names. */
 export function foldBarTicks(model: FoldBarModel, width = FOLD_BAR_WIDTH): Map<number, "aim" | "commit"> {
+  if (model.progressiveLabel) return new Map();
   const column = (value: number): number => Math.max(0, Math.min(width - 1, value));
   return new Map([
     [column(Math.round(model.aimShare * width)), "aim"],
@@ -358,7 +360,8 @@ export function renderFoldBar(model: FoldBarModel, width: number, theme: FoldBar
   const brand = theme.fg("dim", model.brand);
   if (model.stopped) return cut(`${brand} ${theme.fg("error", theme.bold("FOLDING STOPPED"))}` +
     (model.share === null ? "" : neutral(` · ${Math.floor(model.percent ?? model.share * 100)}% full`)));
-  if (model.share === null) return cut(`${brand} ${muted(`not measured yet · folds automatically at ${Math.round(model.commitShare * 100)}%`)}`);
+  if (model.share === null) return cut(`${brand} ${muted(model.progressiveLabel ??
+    `not measured yet · folds automatically at ${Math.round(model.commitShare * 100)}%`)}`);
   const truecolorMode = theme.getColorMode?.() === "truecolor";
   const dark = !lightBackground(theme);
   const shades = foldBarShades(model.palette ?? DEFAULT_FOLD_BAR_PALETTE, dark);
@@ -437,7 +440,7 @@ export function renderFoldBar(model: FoldBarModel, width: number, theme: FoldBar
   else {
     const when = model.share < model.commitShare ? `commit at ${Math.round(model.commitShare * 100)}%`
       : model.weighed ? "commit held" : "at commit point";
-    parts.push(neutral(`${pct}%`), muted(when));
+    parts.push(neutral(`${pct}%`), muted(model.progressiveLabel ?? when));
   }
   if (model.mapped) {
     // N counts compressed folds. Mark/Pin are accompanying states, not added to N, and

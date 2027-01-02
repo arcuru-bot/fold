@@ -636,7 +636,26 @@ export interface CompleteTurn {
   end: number;
 }
 
+export interface ProgressivePolicy {
+  chunkTokens: number;
+  retainTokens: number;
+}
+
+export function resolveProgressive(value: unknown): ProgressivePolicy | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      Object.keys(value).some((key) => key !== "chunkTokens" && key !== "retainTokens")) {
+    throw new Error("progressive must be an object with chunkTokens and/or retainTokens");
+  }
+  const { chunkTokens = 24_000, retainTokens = 24_000 } = value as Partial<ProgressivePolicy>;
+  if (![chunkTokens, retainTokens].every((n) => Number.isSafeInteger(n) && n > 0)) {
+    throw new Error("progressive chunkTokens and retainTokens must be positive whole numbers");
+  }
+  return { chunkTokens, retainTokens };
+}
+
 export interface ActiveContextSnapshot {
+  progressive?: ProgressivePolicy;
   sessionId: string;
   messages: unknown[];
   mapped: MappedMessage[];

@@ -7,6 +7,7 @@ import { join } from "node:path";
 
 const [, , mode, phase, extension] = process.argv;
 const comparison = phase === "compare" ? await import("./working-set.mjs") : null;
+const progressive = mode?.startsWith("progressive") ? await import("./progressive.mjs") : null;
 const raw = comparison && extension === "raw";
 const legacy = extension === "legacy";
 const toolName = legacy ? "pi_fold_context" : "fold";
@@ -29,12 +30,15 @@ const fact = "latch=73🪐";
 const sibling = "umbriel other-branch=91";
 const decisions = ["Release to blue.", "Correction: release to green instead.", "No."];
 // Keep the fact outside the search excerpt, and both outside the brief.
-const result = n => `sample ${n}\n${"r".repeat(3000)}${n === 1 ? "\numbriel\n" : ""}` +
+const baseResult = n => `sample ${n}\n${"r".repeat(3000)}${n === 1 ? "\numbriel\n" : ""}` +
   `${"r".repeat(3000)}${n === 1 ? `\n${fact}\n` : ""}${"s".repeat(6000)}\nend ${n}`;
+const result = n => progressive ? progressive.sampleResult(mode, baseResult, n) : baseResult(n);
 const call = (name, id, args) => ({ type: "toolCall", name, id, arguments: args });
 const text = value => ({ type: "text", text: value });
 const saved = phase === "recover" ? JSON.parse(readFileSync("restart.json")) : null;
 const manager = saved ? sdk.SessionManager.open(saved.file, cwd) : sdk.SessionManager.create(cwd, cwd);
+const projection = progressive?.probe(manager);
+const foldState = () => context.materializeActiveContextState(manager.getBranch(), manager.getSessionId());
 const cuts = () => manager.getBranch().filter(e => e.customType === "pi-fold-context-event" &&
   e.data.kind === "context.commit" && e.data.deferred === false);
 
@@ -44,7 +48,8 @@ const modelRuntime = await sdk.ModelRuntime.create({
   authPath: join(cwd, "auth.json"), modelsPath: null, modelsStorePath: join(cwd, "models-store.json"),
   allowModelNetwork: false, refreshOnCreate: false,
 });
-const model = { ...modelRuntime.getModel("openai", "gpt-4o"), contextWindow: comparison?.windowSize ?? 48_000 };
+const model = { ...modelRuntime.getModel("openai", "gpt-4o"),
+  contextWindow: comparison?.windowSize ?? progressive?.windowSize(mode) ?? 48_000 };
 await modelRuntime.setRuntimeApiKey(model.provider, "offline-fixture");
 const settingsManager = sdk.SettingsManager.inMemory({
   compaction: { enabled: false }, retry: { enabled: false }, cacheWarming: { mode: "off" },
@@ -55,7 +60,8 @@ const resourceLoader = new sdk.DefaultResourceLoader({
   additionalExtensionPaths: raw ? [] : [join(import.meta.dirname, comparison ? "extensions" : extension, "index.js")],
   extensionFactories: [pi => pi.registerTool({
     name: "sample", label: "Sample", description: "Return synthetic evidence.",
-    parameters: { type: "object", properties: { n: { type: "integer" } }, required: ["n"] },
+    parameters: { type: "object", properties: { n: { type: "integer" },
+      ...(progressive ? { pad: { type: "string" } } : {}) }, required: ["n"] },
     async execute(id, { n }) { return { content: [text(result(n))], details: {} }; },
   })],
 });
@@ -66,7 +72,7 @@ const sizes = [];
 const cutFrames = [];
 let reply;
 function assistant(block) {
-  const input = Math.ceil(sizes.at(-1) / 4);
+  const input = Math.ceil((sizes.at(-1) ?? 0) / 4);
   return {
     role: "assistant", content: [block], stopReason: block.type === "toolCall" ? "toolUse" : "stop",
     provider: model.provider, model: model.id, api: model.api, timestamp: Date.now(),
@@ -75,9 +81,10 @@ function assistant(block) {
   };
 }
 modelRuntime.streamSimple = (_, wire) => {
-  if (!saved && cuts().length > cutFrames.length) cutFrames.push(frames.length);
+  if (!progressive && !saved && cuts().length > cutFrames.length) cutFrames.push(frames.length);
   frames.push(structuredClone(wire.messages));
-  sizes.push(comparison ? comparison.inputBytes(wire) : Buffer.byteLength(JSON.stringify(wire.messages)));
+  sizes.push(projection ? projection.capture(wire) :
+    comparison ? comparison.inputBytes(wire) : Buffer.byteLength(JSON.stringify(wire.messages)));
   const message = assistant(reply() ?? text("Done."));
   const stream = createAssistantMessageEventStream();
   queueMicrotask(() => {
@@ -87,6 +94,24 @@ modelRuntime.streamSimple = (_, wire) => {
   });
   return stream;
 };
+if (mode === "progressive-clip") {
+  // Seed the same on-branch state a previous clipping epoch could leave.
+  const { makeStateCheckpoint } = await jiti.import("./extensions/lib/persistence.ts");
+  const { ACTIVE_CONTEXT_STATE_ENTRY } = await jiti.import("./extensions/lib/policy.ts");
+  manager.appendMessage({ role: "user", content: "Historical clipped batch.", timestamp: Date.now() });
+  const blocks = [call("sample", "clip-first", { n: 2 }), call("sample", "clip-peer", { n: 1 })];
+  manager.appendMessage({ ...assistant(blocks[0]), content: blocks });
+  const entryId = manager.appendMessage({ role: "toolResult", toolName: "sample", toolCallId: "clip-first",
+    content: [text(result(2))], isError: false, timestamp: Date.now() });
+  manager.appendMessage({ role: "toolResult", toolName: "sample", toolCallId: "clip-peer",
+    content: [text(result(1))], isError: false, timestamp: Date.now() });
+  manager.appendMessage(assistant(text("Historical batch completed.")));
+  const sessionId = manager.getSessionId();
+  const state = context.parseActiveContextState({ ...context.emptyActiveContextState(sessionId), revision: 1,
+    clips: [{ callId: "clip-first", entryId }] }, sessionId);
+  manager.appendCustomEntry(ACTIVE_CONTEXT_STATE_ENTRY, makeStateCheckpoint(state));
+  assert.deepEqual(foldState().clips, state.clips);
+}
 const { session } = await sdk.createAgentSession({ cwd, agentDir: cwd, modelRuntime, model,
   thinkingLevel: "off", sessionManager: manager, settingsManager, resourceLoader, tools: raw ? ["sample"] : ["sample", toolName] });
 const errors = [];
@@ -106,6 +131,16 @@ function checkPairs(frame, index) {
   }
   assert.equal(pending.size, 0, `frame ${index}: missing final ${[...pending.keys()]}`);
   assert(!JSON.stringify(frame).includes(sibling), `frame ${index}: sibling leaked`);
+}
+
+// Leave a genuine, addressable sibling in the same file before continuing
+// on the original branch. Neither search nor a known id may cross branches.
+function leaveSibling() {
+  const leaf = manager.getLeafId();
+  manager.appendMessage({ role: "user", content: sibling, timestamp: Date.now() });
+  const [other] = searchHistory(manager, { query: "other-branch" });
+  manager.branch(leaf);
+  return other.id;
 }
 
 async function record() {
@@ -132,29 +167,30 @@ async function record() {
   }
   assert(tool(frames.at(-1), `sample-${n}`)?.content[0].text === result(n), "fresh sample lost");
 
-  // Leave a genuine, addressable sibling in the same file. Resume on a branch
-  // ending with a historical tool pair that predates the read-only tool name.
-  const leaf = manager.getLeafId();
-  manager.appendMessage({ role: "user", content: sibling, timestamp: Date.now() });
-  const [other] = searchHistory(manager, { query: "other-branch" });
-  manager.branch(leaf);
+  // Resume with a historical tool pair that predates the read-only tool name.
+  const other = leaveSibling();
   manager.appendMessage(assistant(call("pi_fold_context", "legacy", { action: "peek", id: "old" })));
   manager.appendMessage({ role: "toolResult", toolName: "pi_fold_context", toolCallId: "legacy",
     content: [text("obsolete-payload")], details: { ephemeral: "one read" }, isError: false, timestamp: Date.now() });
   manager.appendMessage(assistant(text("Read.")));
-  writeFileSync("restart.json", JSON.stringify({ file: manager.getSessionFile(), other: other.id, n }));
+  writeFileSync("restart.json", JSON.stringify({ file: manager.getSessionFile(), other, n }));
   return { samples: n, cuts: cutFrames.map(i => ({ frame: i + 1, before: sizes[i - 1], after: sizes[i] })) };
 }
 
-async function recover() {
-  assert.equal(cuts().length, 2);
-  assert(manager.getEntries().some(e => e.message?.content === sibling), "missing negative control");
+async function recover(start = 0, newest = saved.n) {
   const entries = manager.getBranch();
   const state = context.materializeActiveContextState(entries, manager.getSessionId());
   const early = entries.find(e => e.message?.toolCallId === "sample-1");
   assert(state && early, "restart lost the fold state or the first result");
-  const child = state.folds.find(f => f.parentId && context.flattenFoldRefs(f, state).some(r => r.entryId === early.id));
-  assert(child && state.folds.some(f => f.id === child.parentId), "first result must be nested after restart");
+  assert(manager.getEntries().some(e => e.message?.content === sibling), "missing negative control");
+  if (progressive) {
+    assert(state.folds.some(f => context.flattenFoldRefs(f, state).some(r => r.entryId === early.id)),
+      "first result must be inside a chapter after restart");
+  } else {
+    assert.equal(cuts().length, 2);
+    const child = state.folds.find(f => f.parentId && context.flattenFoldRefs(f, state).some(r => r.entryId === early.id));
+    assert(child && state.folds.some(f => f.id === child.parentId), "first result must be nested after restart");
+  }
   let reads = 0;
   async function invoke(args, denied = false) {
     const id = `read-${++reads}`;
@@ -175,16 +211,18 @@ async function recover() {
     return data;
   }
   const { hits } = await invoke({ action: "search", query: "umbriel" });
-  const first = frames[0];
+  const first = frames[start];
   assert(!JSON.stringify(first).includes(fact), "fact already visible on restart");
-  assert(tool(first, `sample-${saved.n}`)?.content[0].text === result(saved.n), "fresh sample lost on restart");
-  assert.match(tool(first, "legacy").content[0].text, /Ephemeral peek consumed/);
-  assert(!JSON.stringify(first).includes("obsolete-payload"));
+  assert(tool(first, `sample-${newest}`)?.content[0].text === result(newest), "fresh sample lost on restart");
+  if (!progressive) {
+    assert.match(tool(first, "legacy").content[0].text, /Ephemeral peek consumed/);
+    assert(!JSON.stringify(first).includes("obsolete-payload"));
+  }
   assert.equal(hits.length, 1);
   const [hit] = hits;
   assert.equal(hit.role, "toolResult");
   assert(hit.excerpt.length <= 240 && hit.excerpt.includes("umbriel"));
-  assert(!JSON.stringify(frames[1]).includes(fact), "search exposed evidence beyond the excerpt");
+  assert(!JSON.stringify(frames[start + 1]).includes(fact), "search exposed evidence beyond the excerpt");
   const expected = result(1);
   let next = { action: "peek", id: hit.id, chars: 4096 };
   let full = "";
@@ -220,7 +258,7 @@ async function recover() {
   }
   assert.match(await invoke({ action: "peek", id: saved.other }, true), /stale history reference/);
   for (let i = 1; i < reads; i++) {
-    for (const frame of frames.slice(i * 2)) {
+    for (const frame of frames.slice(start + i * 2)) {
       const consumed = tool(frame, `read-${i}`);
       assert.match(consumed?.content[0].text, /Ephemeral peek consumed/, `read-${i}`);
       assert(JSON.stringify(consumed).length < 512, `read-${i}: payload retained behind placeholder`);
@@ -229,12 +267,35 @@ async function recover() {
   return { folds: state.folds.length, reads, recoveredUnits: full.length };
 }
 
+async function runProgressive() {
+  const { checkpoint, newest, ...report } = await progressive.run({
+    mode, session, manager, frames, sizes, projection, saved, result, call, text, leaveSibling, foldState,
+    respond(fn) { reply = fn; },
+    chapterSources() {
+      const entries = manager.getBranch();
+      const byId = new Map(entries.map(entry => [entry.id, entry.message]));
+      const state = foldState();
+      return new Map(state.folds.filter(fold => fold.kind === "chapter" && !fold.parentId)
+        .map(fold => [fold.id, context.flattenFoldRefs(fold, state).map(ref => byId.get(ref.entryId))]));
+    },
+  });
+  if (!saved) return report;
+  const start = frames.length;
+  const recall = await recover(start, newest);
+  for (let i = start; i < frames.length; i++) {
+    assert.equal(projection.prefix(i, checkpoint.length), checkpoint.bytes, "recall changed the immutable prefix");
+  }
+  return { ...report, ...recall };
+}
+
 try {
-  await session.bindExtensions({ onError: error => errors.push(error) });
+  await session.bindExtensions({ onError: error => errors.push(error),
+    ...(["progressive-held", "progressive-gap", "progressive-clip"].includes(mode)
+      ? { uiContext: progressive.editorUi(manager, mode, foldState) } : {}) });
   assert.equal(session.getActiveToolNames().includes(toolName), !raw, toolName);
   assert(!session.getActiveToolNames().includes(legacy ? "fold" : "pi_fold_context"));
   const report = comparison ? await comparison.measure({ session, manager, frames, sizes, fact, decisions, result, call, text, tool,
-    respond(fn) { reply = fn; } }) : saved ? await recover() : await record();
+    respond(fn) { reply = fn; } }) : progressive ? await runProgressive() : saved ? await recover() : await record();
   frames.forEach(checkPairs);
   assert.deepEqual(errors, []);
   assert.equal(networkAttempts, 0);
